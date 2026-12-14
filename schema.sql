@@ -26,3 +26,10 @@ CREATE TABLE IF NOT EXISTS logs (
 );
 
 CREATE INDEX IF NOT EXISTS logs_kind_time_idx ON logs (kind, time DESC);
+
+CREATE TABLE IF NOT EXISTS counters (
+  day DATE NOT NULL,
+  kind TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, kind)
+);

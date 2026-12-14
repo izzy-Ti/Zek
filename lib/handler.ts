@@ -3,6 +3,8 @@ import { executeCommand, parseCommand } from "./commands";
 import {
   countLogsSince,
   countLogsToday,
+  getCounterToday,
+  incrementCounterToday,
   isKillSwitchOn,
   listMemory,
   log,
@@ -55,6 +57,22 @@ export function matchTrigger(
     promptText: trimmed,
     commandText: null,
   };
+}
+
+/**
+ * Checks whether the commandText (after leading trigger word) starts with "search" or "google"
+ * on a word boundary and returns the query text with that keyword stripped, or null otherwise.
+ */
+export function extractSearchQuery(commandText: string | null): string | null {
+  if (!commandText) {
+    return null;
+  }
+  const trimmed = commandText.trim();
+  const match = trimmed.match(/^(?:search|google)(?:$|[\s,:;.!?]+([\s\S]*))$/i);
+  if (!match) {
+    return null;
+  }
+  return (match[1] ?? "").trim();
 }
 
 /**
@@ -200,8 +218,10 @@ export async function handleMessage(
     return;
   }
 
-  const question = trigger.promptText;
-  const command = trigger.commandText ? parseCommand(trigger.commandText) : null;
+  const searchQuery = extractSearchQuery(trigger.commandText);
+  const useSearch = searchQuery !== null;
+  const question = useSearch ? searchQuery : trigger.promptText;
+  const command = !useSearch && trigger.commandText ? parseCommand(trigger.commandText) : null;
 
   // 5. Kill switch is not on (still allow "zek start" and "zek status" when stopped)
   if (await isKillSwitchOn()) {
@@ -226,23 +246,54 @@ export async function handleMessage(
     return;
   }
 
-  // 8. Enforce per-minute reply limit before spending a Gemini call
+  // 8. Enforce per-minute reply limit before spending a Gemini/search call
   if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
     return;
   }
 
-  // 9. Fetch replied-to message context if present
+  // 9. Enforce search switch and daily search limit before calling Gemini
+  if (useSearch) {
+    if (!config.ENABLE_SEARCH) {
+      await log("search_disabled", `chat=${chatId} msg=${message.id}`);
+      await sendChunkedReply(
+        message,
+        chatId,
+        "Web search is currently disabled.",
+        "search_disabled",
+      );
+      return;
+    }
+
+    const searchesToday = await getCounterToday("search");
+    if (searchesToday >= config.MAX_SEARCHES_PER_DAY) {
+      await log(
+        "search_limit",
+        `chat=${chatId} msg=${message.id} searchesToday=${searchesToday}`,
+      );
+      await sendChunkedReply(
+        message,
+        chatId,
+        "Search limit reached for today",
+        "search_limit",
+      );
+      return;
+    }
+  }
+
+  // 10. Fetch replied-to message context if present
   const contextText = message.isReply
     ? await extractReplyContext(message)
     : undefined;
 
   if (!question && !contextText) {
-    const promptMsg = `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
+    const promptMsg = useSearch
+      ? `Usage: ${config.TRIGGER_WORD} search <query>`
+      : `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
     await sendChunkedReply(message, chatId, promptMsg, "empty_prompt");
     return;
   }
 
-  // 10. Enforce daily Gemini call cap
+  // 11. Enforce daily Gemini call cap
   const geminiCallsToday = await countLogsToday("gemini_call");
   if (geminiCallsToday >= config.MAX_GEMINI_CALLS_PER_DAY) {
     await log(
@@ -261,15 +312,45 @@ export async function handleMessage(
   const memories = await listMemory();
   await log(
     "gemini_call",
-    `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} hasContext=${Boolean(contextText)}`,
+    `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} hasContext=${Boolean(contextText)} useSearch=${useSearch}`,
   );
 
-  const answer = await generateReply({
-    question,
-    contextText,
-    memories,
-    config,
-  });
+  let answer: string;
+  try {
+    answer = await generateReply({
+      question,
+      contextText,
+      memories,
+      useSearch,
+      config,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await log("error", `chat=${chatId} msg=${message.id} llm: ${msg}`);
+    if (useSearch && (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED"))) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        "Web search is unavailable right now (Gemini API billing/quota is required for Google Search grounding).",
+        "search_quota_error",
+      );
+      return;
+    }
+    throw err;
+  }
 
-  await sendChunkedReply(message, chatId, answer, `chars=${answer.length}`);
+  if (useSearch) {
+    await incrementCounterToday("search");
+    await log(
+      "search",
+      `chat=${chatId} msg=${message.id} query=${question.slice(0, 120)}`,
+    );
+  }
+
+  await sendChunkedReply(
+    message,
+    chatId,
+    answer,
+    `chars=${answer.length}${useSearch ? " search=true" : ""}`,
+  );
 }
