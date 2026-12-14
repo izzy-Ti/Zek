@@ -1,0 +1,133 @@
+import { z } from "zod";
+
+const emptyToUndefined = (value: unknown): unknown =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
+
+const requiredString = (label: string) =>
+  z.preprocess(
+    emptyToUndefined,
+    z.string({ error: `${label} is required` }).trim().min(1, `${label} is required`),
+  );
+
+const positiveIntWithDefault = (defaultValue: number, max?: number) => {
+  let schema = z.coerce.number().int().min(1);
+  if (max !== undefined) {
+    schema = schema.max(max);
+  }
+  return z.preprocess(emptyToUndefined, schema.default(defaultValue));
+};
+
+export const envSchema = z.object({
+  TG_API_ID: z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ error: "TG_API_ID must be a positive integer" })
+      .int("TG_API_ID must be an integer")
+      .positive("TG_API_ID must be a positive integer"),
+  ),
+  TG_API_HASH: requiredString("TG_API_HASH"),
+  TG_SESSION: z.preprocess(emptyToUndefined, z.string().trim().default("")),
+  OWNER_ID: z.preprocess(
+    emptyToUndefined,
+    z
+      .string({ error: "OWNER_ID is required" })
+      .trim()
+      .regex(/^\d+$/, "OWNER_ID must be a numeric Telegram user ID"),
+  ),
+  ALLOWED_CHAT_IDS: z.preprocess(
+    emptyToUndefined,
+    z
+      .string({ error: "ALLOWED_CHAT_IDS is required" })
+      .transform((raw) =>
+        raw
+          .split(",")
+          .map((id) => id.trim())
+          .filter(Boolean),
+      )
+      .pipe(
+        z
+          .array(
+            z
+              .string()
+              .regex(/^-?\d+$/, "Each chat ID in ALLOWED_CHAT_IDS must be a numeric Telegram ID"),
+          )
+          .min(1, "ALLOWED_CHAT_IDS must contain at least one chat ID"),
+      ),
+  ),
+  TRIGGER_WORD: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().min(1).default("zek"),
+  ),
+  DATABASE_URL: z.preprocess(
+    emptyToUndefined,
+    z
+      .string({ error: "DATABASE_URL is required" })
+      .trim()
+      .url("DATABASE_URL must be a valid URL")
+      .refine(
+        (url) => url.startsWith("postgres://") || url.startsWith("postgresql://"),
+        "DATABASE_URL must be a Postgres connection string",
+      ),
+  ),
+  GEMINI_API_KEY: requiredString("GEMINI_API_KEY"),
+  GEMINI_MODEL: requiredString("GEMINI_MODEL"),
+  CRON_SECRET: requiredString("CRON_SECRET"),
+  RUN_SECONDS: positiveIntWithDefault(270, 299),
+  MAX_REPLIES_PER_MIN: positiveIntWithDefault(6),
+  MAX_GEMINI_CALLS_PER_DAY: positiveIntWithDefault(300),
+  SYSTEM_PROMPT: z.preprocess(emptyToUndefined, z.string().trim().optional()),
+});
+
+export type EnvConfig = Readonly<
+  Omit<z.infer<typeof envSchema>, "ALLOWED_CHAT_IDS"> & {
+    ALLOWED_CHAT_IDS: readonly string[];
+  }
+>;
+
+/**
+ * Validates an environment dictionary against Section 4's Zod schema.
+ */
+export function parseEnv(rawEnv: Record<string, string | undefined> = process.env): EnvConfig {
+  const result = envSchema.safeParse(rawEnv);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `  - ${issue.path.join(".") || "(root)"}: ${issue.message}`)
+      .join("\n");
+    throw new Error(`Invalid environment variables:\n${details}`);
+  }
+
+  return Object.freeze({
+    ...result.data,
+    ALLOWED_CHAT_IDS: Object.freeze([...result.data.ALLOWED_CHAT_IDS]),
+  });
+}
+
+let cachedEnv: EnvConfig | undefined;
+
+/**
+ * Returns the cached, Zod-validated configuration parsed from process.env.
+ */
+export function getEnv(): EnvConfig {
+  if (!cachedEnv) {
+    cachedEnv = parseEnv(process.env);
+  }
+  return cachedEnv;
+}
+
+/**
+ * Lazily validated, read-only typed configuration backed by getEnv().
+ */
+export const env: EnvConfig = new Proxy({} as EnvConfig, {
+  get(_target, prop) {
+    return Reflect.get(getEnv(), prop);
+  },
+  has(_target, prop) {
+    return prop in getEnv();
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getEnv());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Object.getOwnPropertyDescriptor(getEnv(), prop);
+  },
+});
