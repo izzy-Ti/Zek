@@ -206,8 +206,24 @@ export const envSchema = z.object({
   MAX_REPLIES_PER_MIN: positiveIntWithDefault(6),
   MAX_GEMINI_CALLS_PER_DAY: positiveIntWithDefault(300),
   SYSTEM_PROMPT: z.preprocess(emptyToUndefined, z.string().trim().optional()),
+  SEARCH_PROVIDER: z.preprocess(
+    (value) => {
+      const cleaned = emptyToUndefined(value);
+      return typeof cleaned === "string" ? cleaned.toLowerCase() : cleaned;
+    },
+    z.enum(["tavily", "exa"]).default("tavily"),
+  ),
+  TAVILY_API_KEY: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().optional(),
+  ),
+  EXA_API_KEY: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().optional(),
+  ),
   ENABLE_SEARCH: booleanWithDefault(true),
-  MAX_SEARCHES_PER_DAY: intWithDefault(50, 0),
+  MAX_SEARCHES_PER_DAY: intWithDefault(30, 0),
+  SEARCH_MAX_RESULTS: intWithDefault(5, 1, 20),
   ENABLE_MEDIA: booleanWithDefault(true),
   MAX_MEDIA_MB: positiveNumberWithDefault(10),
   VOICE_COMMANDS: booleanWithDefault(false),
