@@ -214,6 +214,20 @@ export function isGroupOrChannelChat(
   return Boolean(message.isGroup || message.isChannel || chatId.startsWith("-"));
 }
 
+/**
+ * Returns true when senderId is OWNER_ID or an explicitly allowed owner channel in a group chat.
+ */
+export function isAuthorizedOwnerSender(
+  senderId: string,
+  isGroupChat: boolean,
+  config: Pick<EnvConfig, "OWNER_ID" | "OWNER_CHANNEL_IDS">,
+): boolean {
+  if (senderId === config.OWNER_ID) {
+    return true;
+  }
+  return Boolean(isGroupChat && config.OWNER_CHANNEL_IDS?.includes(senderId));
+}
+
 async function isUnderReplyRateLimit(
   chatId: string,
   messageId: number,
@@ -672,8 +686,8 @@ export async function handleMessage(
   config: EnvConfig = getEnv(),
   options?: HandleMessageOptions,
 ): Promise<void> {
-  // 1. Not its own message
-  if (!message || !message.id || message.out) {
+  // 1. Not its own message, and never reply directly inside broadcast channels
+  if (!message || !message.id || message.out || message.post) {
     return;
   }
 
@@ -692,11 +706,13 @@ export async function handleMessage(
     return;
   }
 
+  const isGroupChat = isGroupOrChannelChat(message, chatId);
+
   // 2. Route private messages from non-owners to guest handler (never groups/channels)
-  if (senderId !== config.OWNER_ID) {
+  if (!isAuthorizedOwnerSender(senderId, isGroupChat, config)) {
     const isPrivateDm =
       message.isPrivate === true &&
-      !isGroupOrChannelChat(message, chatId) &&
+      !isGroupChat &&
       chatId === senderId;
 
     if (!isPrivateDm) {
@@ -792,7 +808,6 @@ export async function handleMessage(
 
   // 9. Extract reply/thread context and handle owner->guest forwarding relays in private chat only (0 Gemini calls)
   const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
-  const isGroupChat = isGroupOrChannelChat(message, chatId);
   if (
     !isGroupChat &&
     (await tryHandleOwnerGuestRelay({
