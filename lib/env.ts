@@ -43,15 +43,43 @@ export function getDatabaseUrl(
   return result.data;
 }
 
+export const tgApiIdSchema = z.preprocess(
+  emptyToUndefined,
+  z.coerce
+    .number({ error: "TG_API_ID must be a positive integer" })
+    .int("TG_API_ID must be an integer")
+    .positive("TG_API_ID must be a positive integer"),
+);
+
+export const tgApiHashSchema = requiredString("TG_API_HASH");
+
+const telegramCredentialsSchema = z.object({
+  TG_API_ID: tgApiIdSchema,
+  TG_API_HASH: tgApiHashSchema,
+});
+
+/**
+ * Validates and returns TG_API_ID and TG_API_HASH for Telegram CLI/runtime helpers.
+ */
+export function getTelegramCredentials(
+  rawEnv: Record<string, string | undefined> = process.env,
+): { TG_API_ID: number; TG_API_HASH: string } {
+  const result = telegramCredentialsSchema.safeParse({
+    TG_API_ID: rawEnv.TG_API_ID,
+    TG_API_HASH: rawEnv.TG_API_HASH,
+  });
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid Telegram credentials: ${details}`);
+  }
+  return result.data;
+}
+
 export const envSchema = z.object({
-  TG_API_ID: z.preprocess(
-    emptyToUndefined,
-    z.coerce
-      .number({ error: "TG_API_ID must be a positive integer" })
-      .int("TG_API_ID must be an integer")
-      .positive("TG_API_ID must be a positive integer"),
-  ),
-  TG_API_HASH: requiredString("TG_API_HASH"),
+  TG_API_ID: tgApiIdSchema,
+  TG_API_HASH: tgApiHashSchema,
   TG_SESSION: z.preprocess(emptyToUndefined, z.string().trim().default("")),
   OWNER_ID: z.preprocess(
     emptyToUndefined,
