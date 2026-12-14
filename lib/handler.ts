@@ -17,6 +17,7 @@ import {
   type MediaAttachment,
 } from "./llm";
 import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
+import { webSearch, type SearchResult } from "./search";
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
@@ -280,7 +281,8 @@ async function runLlmAndReply(params: {
     return;
   }
 
-  if (useSearch && !question && !contextText) {
+  const effectiveSearchQuery = question.trim() || contextText?.trim() || "";
+  if (useSearch && !effectiveSearchQuery) {
     await sendChunkedReply(
       message,
       chatId,
@@ -292,6 +294,32 @@ async function runLlmAndReply(params: {
 
   if (!(await isUnderGeminiDailyCap(message, chatId, config))) {
     return;
+  }
+
+  let searchResults: SearchResult[] | undefined;
+  if (useSearch) {
+    try {
+      searchResults = await webSearch(effectiveSearchQuery, config);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await log(
+        "error",
+        `chat=${chatId} msg=${message.id} search provider=${config.SEARCH_PROVIDER}: ${errMsg}`,
+      );
+      await sendChunkedReply(
+        message,
+        chatId,
+        "Search is unavailable right now",
+        "search_error",
+      );
+      return;
+    }
+
+    await incrementCounterToday("search");
+    await log(
+      "search",
+      `chat=${chatId} msg=${message.id} provider=${config.SEARCH_PROVIDER} results=${searchResults.length} query=${effectiveSearchQuery.slice(0, 120)}`,
+    );
   }
 
   const memories = await listMemory();
@@ -306,34 +334,20 @@ async function runLlmAndReply(params: {
   let answer: string;
   try {
     answer = await generateReply({
-      question,
+      question:
+        useSearch && !question.trim() && contextText
+          ? "Summarize the search results relevant to the quoted context."
+          : question,
       contextText,
       memories,
-      useSearch,
+      searchResults,
       media,
       config,
     });
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     await log("error", `chat=${chatId} msg=${message.id} llm: ${errMsg}`);
-    if (useSearch && (errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED"))) {
-      await sendChunkedReply(
-        message,
-        chatId,
-        "Web search is unavailable right now (Gemini API billing/quota is required for Google Search grounding).",
-        "search_quota_error",
-      );
-      return;
-    }
     throw err;
-  }
-
-  if (useSearch) {
-    await incrementCounterToday("search");
-    await log(
-      "search",
-      `chat=${chatId} msg=${message.id} query=${question.slice(0, 120)}`,
-    );
   }
 
   await sendChunkedReply(
