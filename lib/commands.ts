@@ -2,6 +2,7 @@ import {
   addMemory,
   countLogsToday,
   deleteMemory,
+  getCounterToday,
   isKillSwitchOn,
   KILL_SWITCH_KV_KEY,
   listMemory,
@@ -58,7 +59,10 @@ export function parseCommand(prompt: string): ParsedCommand | null {
  */
 export async function executeCommand(
   command: ParsedCommand,
-  config: Pick<EnvConfig, "TRIGGER_WORD" | "MAX_GEMINI_CALLS_PER_DAY">,
+  config: Pick<
+    EnvConfig,
+    "TRIGGER_WORD" | "MAX_GEMINI_CALLS_PER_DAY" | "ENABLE_SEARCH" | "MAX_SEARCHES_PER_DAY"
+  >,
 ): Promise<string> {
   switch (command.name) {
     case "stop": {
@@ -70,15 +74,17 @@ export async function executeCommand(
       return "Zek is now ON.";
     }
     case "status": {
-      const [stopped, repliesToday, geminiCallsToday] = await Promise.all([
+      const [stopped, repliesToday, geminiCallsToday, searchesToday] = await Promise.all([
         isKillSwitchOn(),
         countLogsToday("reply"),
         countLogsToday("gemini_call"),
+        getCounterToday("search"),
       ]);
       return [
         `Status: ${stopped ? "OFF" : "ON"}`,
         `Replies today: ${repliesToday}`,
         `Gemini calls today: ${geminiCallsToday} / ${config.MAX_GEMINI_CALLS_PER_DAY}`,
+        `Searches today: ${searchesToday} / ${config.MAX_SEARCHES_PER_DAY}${config.ENABLE_SEARCH ? "" : " (disabled)"}`,
       ].join("\n");
     }
     case "remember": {

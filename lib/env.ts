@@ -9,13 +9,37 @@ const requiredString = (label: string) =>
     z.string({ error: `${label} is required` }).trim().min(1, `${label} is required`),
   );
 
-const positiveIntWithDefault = (defaultValue: number, max?: number) => {
-  let schema = z.coerce.number().int().min(1);
+const intWithDefault = (defaultValue: number, min = 1, max?: number) => {
+  let schema = z.coerce.number().int().min(min);
   if (max !== undefined) {
     schema = schema.max(max);
   }
   return z.preprocess(emptyToUndefined, schema.default(defaultValue));
 };
+
+const positiveIntWithDefault = (defaultValue: number, max?: number) =>
+  intWithDefault(defaultValue, 1, max);
+
+const booleanWithDefault = (defaultValue: boolean) =>
+  z.preprocess((value) => {
+    const cleaned = emptyToUndefined(value);
+    if (cleaned === undefined) {
+      return undefined;
+    }
+    if (typeof cleaned === "boolean") {
+      return cleaned;
+    }
+    if (typeof cleaned === "string") {
+      const normalized = cleaned.trim().toLowerCase();
+      if (normalized === "true" || normalized === "1") {
+        return true;
+      }
+      if (normalized === "false" || normalized === "0") {
+        return false;
+      }
+    }
+    return value;
+  }, z.boolean({ error: "Expected boolean (true/false)" }).default(defaultValue));
 
 export const databaseUrlSchema = z.preprocess(
   emptyToUndefined,
@@ -173,6 +197,8 @@ export const envSchema = z.object({
   MAX_REPLIES_PER_MIN: positiveIntWithDefault(6),
   MAX_GEMINI_CALLS_PER_DAY: positiveIntWithDefault(300),
   SYSTEM_PROMPT: z.preprocess(emptyToUndefined, z.string().trim().optional()),
+  ENABLE_SEARCH: booleanWithDefault(true),
+  MAX_SEARCHES_PER_DAY: intWithDefault(50, 0),
 });
 
 export type EnvConfig = Readonly<

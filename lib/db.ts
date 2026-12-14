@@ -170,6 +170,36 @@ export async function countLogsToday(kind: string): Promise<number> {
 }
 
 /**
+ * Reads today's (UTC) counter value for a given kind.
+ */
+export async function getCounterToday(kind: string): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT count
+    FROM counters
+    WHERE day = (NOW() AT TIME ZONE 'UTC')::date
+      AND kind = ${kind}
+    LIMIT 1
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Atomically increments today's (UTC) counter for a given kind and returns the new value.
+ */
+export async function incrementCounterToday(kind: string): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    INSERT INTO counters (day, kind, count)
+    VALUES ((NOW() AT TIME ZONE 'UTC')::date, ${kind}, 1)
+    ON CONFLICT (day, kind)
+    DO UPDATE SET count = counters.count + 1
+    RETURNING count
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
  * Appends an event entry to the logs table.
  */
 export async function log(kind: string, detail?: unknown): Promise<void> {
