@@ -3,6 +3,9 @@ import { z } from "zod";
 const emptyToUndefined = (value: unknown): unknown =>
   typeof value === "string" && value.trim() === "" ? undefined : value;
 
+const optionalString = () =>
+  z.preprocess(emptyToUndefined, z.string().trim().optional());
+
 const requiredString = (label: string) =>
   z.preprocess(
     emptyToUndefined,
@@ -147,6 +150,30 @@ const requiredAllowedChatIdsSchema = z.preprocess(
 const cronSecretSchema = requiredString("CRON_SECRET");
 const runSecondsSchema = positiveIntWithDefault(270, 299);
 
+const googleOAuthCredentialsSchema = z.object({
+  GOOGLE_CLIENT_ID: requiredString("GOOGLE_CLIENT_ID"),
+  GOOGLE_CLIENT_SECRET: requiredString("GOOGLE_CLIENT_SECRET"),
+});
+
+/**
+ * Validates and returns GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET for local Gmail OAuth setup.
+ */
+export function getGoogleOAuthCredentials(
+  rawEnv: Record<string, string | undefined> = process.env,
+): { GOOGLE_CLIENT_ID: string; GOOGLE_CLIENT_SECRET: string } {
+  const result = googleOAuthCredentialsSchema.safeParse({
+    GOOGLE_CLIENT_ID: rawEnv.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: rawEnv.GOOGLE_CLIENT_SECRET,
+  });
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid Google OAuth credentials: ${details}`);
+  }
+  return result.data;
+}
+
 const pollEnvSchema = z.object({
   TG_API_ID: tgApiIdSchema,
   TG_API_HASH: tgApiHashSchema,
@@ -227,6 +254,15 @@ export const envSchema = z.object({
   ENABLE_MEDIA: booleanWithDefault(true),
   MAX_MEDIA_MB: positiveNumberWithDefault(10),
   VOICE_COMMANDS: booleanWithDefault(false),
+  GOOGLE_CLIENT_ID: optionalString(),
+  GOOGLE_CLIENT_SECRET: optionalString(),
+  GOOGLE_REFRESH_TOKEN: optionalString(),
+  GMAIL_ADDRESS: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().email("GMAIL_ADDRESS must be a valid email").optional(),
+  ),
+  PENDING_TTL_MINUTES: positiveIntWithDefault(30),
+  MAX_EMAILS_PER_DAY: intWithDefault(10, 0),
 });
 
 export type EnvConfig = Readonly<
