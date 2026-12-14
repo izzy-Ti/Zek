@@ -30,6 +30,7 @@ import {
 } from "./llm";
 import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
 import { webSearch, type SearchResult } from "./search";
+import type { ReadOnlyPersonalClient } from "./telegram";
 import { formatTelegramHtml } from "./telegram-format";
 import {
   PENDING_EMAIL_TYPE,
@@ -48,6 +49,7 @@ export type EmailSender = (
 export type HandleMessageOptions = {
   gmailService?: EmailToolGmailService;
   emailSender?: EmailSender;
+  personalClient?: ReadOnlyPersonalClient | null;
 };
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
@@ -640,7 +642,9 @@ async function runLlmAndReply(params: {
       media,
       mode,
       enableEmailTools: mode === "owner" && !useSearch,
+      enableDmTools: mode === "owner" && !useSearch,
       gmailService: options?.gmailService,
+      personalClient: options?.personalClient,
       chatId,
       messageId: message.id,
       beforeGeminiCall: createGeminiCallGuard({

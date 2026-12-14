@@ -9,6 +9,7 @@
     "lint": "eslint",
     "db:init": "tsx scripts/db-init.ts",
     "tg:login": "tsx scripts/login.ts",
+    "tg:personal": "tsx scripts/login-personal.ts",
     "tg:chats": "tsx scripts/list-chats.ts",
     "gmail:auth": "tsx scripts/gmail-auth.ts"
   },
