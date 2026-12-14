@@ -151,13 +151,23 @@ export async function runPollCycle(
     }
     client = agentSettled.value;
 
-    // Populate agent dialog entity cache for numeric chat IDs.
-    const dialogs = await client.getDialogs({ limit: 100 });
+    // Populate agent dialog entity cache for numeric chat IDs (including -100... discussion groups).
+    const dialogs = await client.getDialogs({ limit: 200 });
     dialogById = new Map(
       dialogs
         .filter((dialog) => dialog.id !== undefined)
         .map((dialog) => [dialog.id!.toString(), dialog.inputEntity]),
     );
+    for (const chatId of config.ALLOWED_CHAT_IDS) {
+      if (!dialogById.has(chatId)) {
+        try {
+          const entity = await client.getInputEntity(chatId);
+          dialogById.set(chatId, entity);
+        } catch {
+          // Will retry by raw chatId in catchup below if needed
+        }
+      }
+    }
 
     const configuredOwnerId =
       (config as { OWNER_ID?: string }).OWNER_ID?.trim() ||

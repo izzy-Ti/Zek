@@ -167,11 +167,11 @@ export function formatGuestDisplayName(
 }
 
 /**
- * Step 1 scripted prompt asking a new guest to leave their message for Israel.
+ * Step 1 scripted prompt asking a new guest to write here only if urgent, otherwise contact Israel directly.
  */
 export function buildGuestPromptMessage(signature: string): string {
   const sig = signature.trim() || "~From Zek";
-  return `Hey there! I'm Zek, Israel's assistant. If you have anything you want Israel to get, put your message right here.\n\n${sig}`;
+  return `Hey there! I'm Zek, Israel's assistant. Please write here only if it's urgent — if not, please talk to him here: @israelashenafi\n\n${sig}`;
 }
 
 /**
@@ -190,9 +190,26 @@ export function isBareGreeting(text: string): boolean {
   if (!normalized) {
     return false;
   }
-  return /^(?:h+e+y+|h+i+|hello+|yo+|sup+|selam+|salut|good\s+(?:morning|afternoon|evening))(?:\s+(?:zek|there|bro|man|dude))?[!.,?~]*$/i.test(
+  return /^(?:h+e+y+|h+i+|hello+|yo+|sup+|selam+|salut|good\s+(?:morning|afternoon|evening))(?:\s+(?:zek|there|bro|man|dude))?(?:[\s,]+(?:how\s+(?:are\s+(?:u|you)|r\s+u)(?:\s+doing)?|what'?s\s+up|are\s+you\s+there))?[!.,?~]*$/i.test(
     normalized,
   );
+}
+
+const NON_URGENT_ACK_PART =
+  "(?:o+k+a*y*|k+|alright|sure|got\\s+it|cool|thanks?(?:\\s+you)?|thank\\s+you|thx|np|no\\s+(?:problem|worries)|not\\s+urgent|it'?s\\s+not\\s+urgent|never\\s*mind|nvm|i\\s+will)";
+
+/**
+ * Returns true for short non-urgent acknowledgements (e.g. "ok thanks") after the prompt.
+ */
+export function isNonUrgentAck(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  return new RegExp(
+    `^${NON_URGENT_ACK_PART}(?:[,\\s]+${NON_URGENT_ACK_PART})*(?:\\s+(?:zek|bro|man|dude))?[!.,?~]*$`,
+    "i",
+  ).test(normalized);
 }
 
 /**
@@ -457,8 +474,8 @@ export async function handleGuestMessage(params: {
     return;
   }
 
-  // currentState === "prompted": ignore repeat bare greetings until they write what they want
-  if (greetingOnly) {
+  // currentState === "prompted": ignore repeat greetings or short acks until an urgent message is sent
+  if (greetingOnly || (!hasMedia && isNonUrgentAck(rawText))) {
     return;
   }
 
