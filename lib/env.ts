@@ -77,10 +77,82 @@ export function getTelegramCredentials(
   return result.data;
 }
 
+const tgSessionSchema = z.preprocess(emptyToUndefined, z.string().trim().default(""));
+
+const chatIdArraySchema = z
+  .string()
+  .transform((raw) =>
+    raw
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+  )
+  .pipe(
+    z.array(
+      z
+        .string()
+        .regex(/^-?\d+$/, "Each chat ID in ALLOWED_CHAT_IDS must be a numeric Telegram ID"),
+    ),
+  );
+
+const optionalAllowedChatIdsSchema = z.preprocess(
+  emptyToUndefined,
+  chatIdArraySchema.default([]),
+);
+
+const requiredAllowedChatIdsSchema = z.preprocess(
+  emptyToUndefined,
+  z
+    .string({ error: "ALLOWED_CHAT_IDS is required" })
+    .pipe(chatIdArraySchema)
+    .refine(
+      (ids) => ids.length > 0,
+      "ALLOWED_CHAT_IDS must contain at least one chat ID",
+    ),
+);
+
+const cronSecretSchema = requiredString("CRON_SECRET");
+const runSecondsSchema = positiveIntWithDefault(270, 299);
+
+const pollEnvSchema = z.object({
+  TG_API_ID: tgApiIdSchema,
+  TG_API_HASH: tgApiHashSchema,
+  TG_SESSION: tgSessionSchema,
+  ALLOWED_CHAT_IDS: optionalAllowedChatIdsSchema,
+  DATABASE_URL: databaseUrlSchema,
+  CRON_SECRET: cronSecretSchema,
+  RUN_SECONDS: runSecondsSchema,
+});
+
+export type PollConfig = Readonly<
+  Omit<z.infer<typeof pollEnvSchema>, "ALLOWED_CHAT_IDS"> & {
+    ALLOWED_CHAT_IDS: readonly string[];
+  }
+>;
+
+/**
+ * Validates and returns the environment subset required by GET /api/poll.
+ */
+export function getPollConfig(
+  rawEnv: Record<string, string | undefined> = process.env,
+): PollConfig {
+  const result = pollEnvSchema.safeParse(rawEnv);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `  - ${issue.path.join(".") || "(root)"}: ${issue.message}`)
+      .join("\n");
+    throw new Error(`Invalid poll environment variables:\n${details}`);
+  }
+  return Object.freeze({
+    ...result.data,
+    ALLOWED_CHAT_IDS: Object.freeze([...result.data.ALLOWED_CHAT_IDS]),
+  });
+}
+
 export const envSchema = z.object({
   TG_API_ID: tgApiIdSchema,
   TG_API_HASH: tgApiHashSchema,
-  TG_SESSION: z.preprocess(emptyToUndefined, z.string().trim().default("")),
+  TG_SESSION: tgSessionSchema,
   OWNER_ID: z.preprocess(
     emptyToUndefined,
     z
@@ -88,26 +160,7 @@ export const envSchema = z.object({
       .trim()
       .regex(/^\d+$/, "OWNER_ID must be a numeric Telegram user ID"),
   ),
-  ALLOWED_CHAT_IDS: z.preprocess(
-    emptyToUndefined,
-    z
-      .string({ error: "ALLOWED_CHAT_IDS is required" })
-      .transform((raw) =>
-        raw
-          .split(",")
-          .map((id) => id.trim())
-          .filter(Boolean),
-      )
-      .pipe(
-        z
-          .array(
-            z
-              .string()
-              .regex(/^-?\d+$/, "Each chat ID in ALLOWED_CHAT_IDS must be a numeric Telegram ID"),
-          )
-          .min(1, "ALLOWED_CHAT_IDS must contain at least one chat ID"),
-      ),
-  ),
+  ALLOWED_CHAT_IDS: requiredAllowedChatIdsSchema,
   TRIGGER_WORD: z.preprocess(
     emptyToUndefined,
     z.string().trim().min(1).default("zek"),
@@ -115,8 +168,8 @@ export const envSchema = z.object({
   DATABASE_URL: databaseUrlSchema,
   GEMINI_API_KEY: requiredString("GEMINI_API_KEY"),
   GEMINI_MODEL: requiredString("GEMINI_MODEL"),
-  CRON_SECRET: requiredString("CRON_SECRET"),
-  RUN_SECONDS: positiveIntWithDefault(270, 299),
+  CRON_SECRET: cronSecretSchema,
+  RUN_SECONDS: runSecondsSchema,
   MAX_REPLIES_PER_MIN: positiveIntWithDefault(6),
   MAX_GEMINI_CALLS_PER_DAY: positiveIntWithDefault(300),
   SYSTEM_PROMPT: z.preprocess(emptyToUndefined, z.string().trim().optional()),
