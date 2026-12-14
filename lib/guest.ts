@@ -1,4 +1,5 @@
 import type { Api, TelegramClient } from "telegram";
+import type { EntityLike } from "telegram/define";
 import {
   AWAY_OVERRIDE_KV_KEY,
   countGuestMessagesLastHour,
@@ -15,6 +16,7 @@ import {
   recordGuestMessage,
   setKV,
   setKVIfMissing,
+  transitionKV,
 } from "./db";
 import { ALWAYS_BLOCKED_CHAT_ID, type EnvConfig } from "./env";
 import {
@@ -22,7 +24,7 @@ import {
   sendChunkedTelegramReply,
 } from "./telegram-format";
 
-export const GUEST_WELCOME_KV_PREFIX = "guest_welcomed:";
+export const GUEST_STATE_KV_PREFIX = "guest_state:";
 export const GUEST_PROFILE_KV_PREFIX = "guest_profile:";
 export const GUEST_FWD_KV_PREFIX = "guest_fwd:";
 
@@ -165,11 +167,19 @@ export function formatGuestDisplayName(
 }
 
 /**
- * Builds the single fixed welcome reply signed with SIGNATURE.
+ * Step 1 scripted prompt asking a new guest to leave their message for Israel.
  */
-export function buildGuestWelcomeMessage(signature: string): string {
+export function buildGuestPromptMessage(signature: string): string {
   const sig = signature.trim() || "~From Zek";
-  return `Hey! I'm Zek, Israel's assistant. If you have a message or need anything from Israel, drop it right here and I'll pass it along to him.\n\n${sig}`;
+  return `Hey there! I'm Zek, Israel's assistant. If you have anything you want Israel to get, put your message right here.\n\n${sig}`;
+}
+
+/**
+ * Step 2 scripted confirmation after forwarding a guest's message to Israel.
+ */
+export function buildGuestConfirmMessage(signature: string): string {
+  const sig = signature.trim() || "~From Zek";
+  return `Thank you! I've forwarded your message to Israel.\n\n${sig}`;
 }
 
 /**
@@ -187,6 +197,90 @@ export function formatOwnerRelayText(
       ? body
       : `${body.slice(0, MAX_FORWARD_TEXT_PREVIEW - 3).trimEnd()}...`;
   return `Message from ${cleanName} [${senderId}]:\n${clipped}`;
+}
+
+/**
+ * Sends a guest relay bubble (text + optional forwarded media) to the owner via TelegramClient.
+ */
+export async function sendGuestForwardToOwnerViaClient(
+  client: TelegramClient,
+  ownerPeer: EntityLike,
+  params: GuestForwardToOwnerParams & { fromPeer?: EntityLike },
+): Promise<number[]> {
+  const ids: number[] = [];
+  const relayText = formatOwnerRelayText(
+    params.displayName,
+    params.senderId,
+    params.text,
+  );
+  const textSent = await client.sendMessage(ownerPeer, {
+    message: formatTelegramHtml(relayText),
+    parseMode: "html",
+    linkPreview: false,
+  });
+  if (textSent?.id) {
+    ids.push(textSent.id);
+  }
+
+  if ((params.message as { media?: unknown }).media) {
+    try {
+      const fromPeer =
+        params.fromPeer ?? params.message.inputChat ?? params.chatId;
+      const forwarded = await client.forwardMessages(ownerPeer, {
+        messages: [params.message.id],
+        fromPeer,
+      });
+      for (const fwd of forwarded) {
+        if (fwd?.id) {
+          ids.push(fwd.id);
+        }
+      }
+    } catch {
+      // Text relay message above already delivered sender + attachment notice.
+    }
+  }
+
+  return ids;
+}
+
+/**
+ * Delivers an owner reply or forwarded message to a guest via TelegramClient.
+ */
+export async function sendOwnerMessageToGuestViaClient(
+  client: TelegramClient,
+  guestPeer: EntityLike,
+  params: ForwardToGuestParams & { fallbackFromPeer?: EntityLike },
+): Promise<void> {
+  if (
+    params.sourceMessage &&
+    (params.sourceMessage as { media?: unknown }).media &&
+    !params.text
+  ) {
+    const fromPeer =
+      params.fallbackFromPeer ??
+      params.fromChatId ??
+      params.sourceMessage.inputChat ??
+      params.sourceMessage.chatId?.toString() ??
+      "";
+    await client.forwardMessages(guestPeer, {
+      messages: [params.sourceMessage.id],
+      fromPeer,
+    });
+    return;
+  }
+
+  const outboundText =
+    params.text ??
+    (params.sourceMessage?.message ?? params.sourceMessage?.text ?? "").trim();
+  if (!outboundText) {
+    throw new Error("Cannot send an empty message to guest.");
+  }
+
+  await client.sendMessage(guestPeer, {
+    message: formatTelegramHtml(outboundText),
+    parseMode: "html",
+    linkPreview: false,
+  });
 }
 
 async function deliverGuestForwardToOwner(
@@ -218,41 +312,7 @@ async function deliverGuestForwardToOwner(
     throw new Error("No Telegram client available to forward guest message to owner.");
   }
 
-  const ids: number[] = [];
-  const labelText = `From ${displayName} [${senderId}]:`;
-  const labelSent = await client.sendMessage(config.OWNER_ID, {
-    message: formatTelegramHtml(labelText),
-    parseMode: "html",
-    linkPreview: false,
-  });
-  if (labelSent?.id) {
-    ids.push(labelSent.id);
-  }
-
-  try {
-    const forwarded = await client.forwardMessages(config.OWNER_ID, {
-      messages: [message.id],
-      fromPeer: message.inputChat ?? chatId,
-    });
-    for (const fwd of forwarded) {
-      if (fwd?.id) {
-        ids.push(fwd.id);
-      }
-    }
-  } catch {
-    if (text.trim()) {
-      const textSent = await client.sendMessage(config.OWNER_ID, {
-        message: formatTelegramHtml(text.trim()),
-        parseMode: "html",
-        linkPreview: false,
-      });
-      if (textSent?.id) {
-        ids.push(textSent.id);
-      }
-    }
-  }
-
-  return ids;
+  return sendGuestForwardToOwnerViaClient(client, config.OWNER_ID, params);
 }
 
 async function deliverMessageToGuest(params: {
@@ -278,37 +338,14 @@ async function deliverMessageToGuest(params: {
     throw new Error("No Telegram client available to deliver message to guest.");
   }
 
-  if (params.sourceMessage && (params.sourceMessage as { media?: unknown }).media && !params.text) {
-    await client.forwardMessages(params.guestId, {
-      messages: [params.sourceMessage.id],
-      fromPeer:
-        params.fromChatId ??
-        params.sourceMessage.inputChat ??
-        params.sourceMessage.chatId?.toString() ??
-        "",
-    });
-    return;
-  }
-
-  const outboundText =
-    params.text ??
-    (params.sourceMessage?.message ?? params.sourceMessage?.text ?? "").trim();
-  if (!outboundText) {
-    throw new Error("Cannot send an empty message to guest.");
-  }
-
-  await client.sendMessage(params.guestId, {
-    message: formatTelegramHtml(outboundText),
-    parseMode: "html",
-    linkPreview: false,
-  });
+  await sendOwnerMessageToGuestViaClient(client, params.guestId, params);
 }
 
 /**
- * Handles private non-owner messages sent to Zek's own account:
- * - Replies ONCE per guest with the fixed intro signed by SIGNATURE (no AI chat)
- * - Forwards every incoming guest message (text or media) to the owner's chat
- * - Records message mappings so the owner can reply/forward back
+ * Handles private non-owner messages sent to Zek's own account (0 Gemini calls):
+ * 1) First contact -> replies ONLY with Step 1 prompt ("put your message here"), does not spam owner with "hey zek"
+ * 2) Second message -> forwards user's real message to owner AND sends Step 2 confirmation ("Thank you!")
+ * 3) Follow-up messages -> silently forwards to owner without extra replies to the guest
  */
 export async function handleGuestMessage(params: {
   message: Api.Message;
@@ -378,26 +415,31 @@ export async function handleGuestMessage(params: {
   };
   await setKV(`${GUEST_PROFILE_KV_PREFIX}${senderId}`, JSON.stringify(profile));
 
-  const welcomeKey = `${GUEST_WELCOME_KV_PREFIX}${senderId}`;
-  const claimedWelcome = await setKVIfMissing(welcomeKey, "1");
+  const stateKey = `${GUEST_STATE_KV_PREFIX}${senderId}`;
+  const claimedPrompt = await setKVIfMissing(stateKey, "prompted");
 
-  if (claimedWelcome) {
-    const welcomeText = buildGuestWelcomeMessage(config.SIGNATURE);
+  // Step 1: First knock -> send fixed prompt asking them to write their message for Israel
+  if (claimedPrompt) {
+    const promptText = buildGuestPromptMessage(config.SIGNATURE);
     try {
       await sendChunkedTelegramReply(
         message,
         chatId,
-        welcomeText,
-        `mode=guest_welcome user=${senderId}`,
+        promptText,
+        `mode=guest_prompt user=${senderId}`,
       );
       await incrementCounterToday("guest");
-      await log("guest_welcome", `user=${senderId} msg=${message.id}`);
+      await recordGuestMessage(senderId);
+      await log("guest_prompted", `user=${senderId} msg=${message.id}`);
     } catch (err) {
-      await deleteKV(welcomeKey).catch(() => {});
+      await deleteKV(stateKey).catch(() => {});
       throw err;
     }
+    return;
   }
 
+  // Step 2 & follow-ups: Forward their actual message to Israel
+  const claimedConfirm = await transitionKV(stateKey, "prompted", "confirmed");
   await recordGuestMessage(senderId);
 
   try {
@@ -428,11 +470,28 @@ export async function handleGuestMessage(params: {
       `user=${senderId} msg=${message.id} ownerMsgs=${ownerMsgIds.join(",") || "none"}`,
     );
   } catch (err) {
+    if (claimedConfirm) {
+      await setKV(stateKey, "prompted").catch(() => {});
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     await log(
       "error",
       `guest_forward user=${senderId} msg=${message.id}: ${errMsg}`,
     );
+    return;
+  }
+
+  // Send Step 2 fixed confirmation only once
+  if (claimedConfirm) {
+    const confirmText = buildGuestConfirmMessage(config.SIGNATURE);
+    await sendChunkedTelegramReply(
+      message,
+      chatId,
+      confirmText,
+      `mode=guest_confirm user=${senderId}`,
+    );
+    await incrementCounterToday("guest");
+    await log("guest_confirmed", `user=${senderId} msg=${message.id}`);
   }
 }
 

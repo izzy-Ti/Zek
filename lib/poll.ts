@@ -15,7 +15,8 @@ import {
   type ReadOnlyPersonalClient,
 } from "./telegram";
 import {
-  formatOwnerRelayText,
+  sendGuestForwardToOwnerViaClient,
+  sendOwnerMessageToGuestViaClient,
   type ForwardToGuestParams,
   type GuestForwardToOwnerParams,
 } from "./guest";
@@ -84,48 +85,13 @@ export async function runPollCycle(
     if (!client || !ownerNotifyPeer) {
       throw new Error("Owner chat target is not available.");
     }
-    const ids: number[] = [];
-    const labelText = `From ${params.displayName} [${params.senderId}]:`;
-    const labelSent = await client.sendMessage(ownerNotifyPeer, {
-      message: formatTelegramHtml(labelText),
-      parseMode: "html",
-      linkPreview: false,
-    });
-    if (labelSent?.id) {
-      ids.push(labelSent.id);
-    }
-
-    try {
-      const fromPeer =
+    return sendGuestForwardToOwnerViaClient(client, ownerNotifyPeer, {
+      ...params,
+      fromPeer:
         dialogById.get(params.chatId) ??
         params.message.inputChat ??
-        params.chatId;
-      const forwarded = await client.forwardMessages(ownerNotifyPeer, {
-        messages: [params.message.id],
-        fromPeer,
-      });
-      for (const fwd of forwarded) {
-        if (fwd?.id) {
-          ids.push(fwd.id);
-        }
-      }
-    } catch {
-      const fallbackText = formatOwnerRelayText(
-        params.displayName,
-        params.senderId,
-        params.text,
-      );
-      const sent = await client.sendMessage(ownerNotifyPeer, {
-        message: formatTelegramHtml(fallbackText),
-        parseMode: "html",
-        linkPreview: false,
-      });
-      if (sent?.id) {
-        ids.push(sent.id);
-      }
-    }
-
-    return ids;
+        params.chatId,
+    });
   };
 
   const sendToGuest = async (params: ForwardToGuestParams): Promise<void> => {
@@ -133,34 +99,9 @@ export async function runPollCycle(
       throw new Error("Telegram client is not connected.");
     }
     const target = dialogById.get(params.guestId) ?? params.guestId;
-    if (
-      params.sourceMessage &&
-      (params.sourceMessage as { media?: unknown }).media &&
-      !params.text
-    ) {
-      const fromPeer =
-        dialogById.get(params.fromChatId ?? "") ??
-        params.fromChatId ??
-        params.sourceMessage.inputChat ??
-        "";
-      await client.forwardMessages(target, {
-        messages: [params.sourceMessage.id],
-        fromPeer,
-      });
-      return;
-    }
-
-    const outboundText =
-      params.text ??
-      (params.sourceMessage?.message ?? params.sourceMessage?.text ?? "").trim();
-    if (!outboundText) {
-      throw new Error("Cannot send an empty message to guest.");
-    }
-
-    await client.sendMessage(target, {
-      message: formatTelegramHtml(outboundText),
-      parseMode: "html",
-      linkPreview: false,
+    await sendOwnerMessageToGuestViaClient(client, target, {
+      ...params,
+      fallbackFromPeer: dialogById.get(params.fromChatId ?? ""),
     });
   };
 
@@ -250,7 +191,7 @@ export async function runPollCycle(
       }
     }
 
-    // Catch up recent unread non-owner private user DMs (e.g. guests messaging between runs)
+    // Catch up recent non-owner private user DMs (unread or active within 2 hours)
     const allowedSet = new Set(config.ALLOWED_CHAT_IDS);
     const blockedSet = new Set([ALWAYS_BLOCKED_CHAT_ID, ...config.BLOCKED_CHAT_IDS]);
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -264,7 +205,6 @@ export async function runPollCycle(
       if (
         !chatId ||
         !dialog.isUser ||
-        dialog.unreadCount <= 0 ||
         allowedSet.has(chatId) ||
         blockedSet.has(chatId) ||
         (dialog.entity as { bot?: boolean } | undefined)?.bot
@@ -272,10 +212,20 @@ export async function runPollCycle(
         continue;
       }
 
+      const isRecent =
+        typeof dialog.date === "number" &&
+        nowSeconds - dialog.date <= GUEST_CATCHUP_MAX_AGE_SECONDS;
+      if (dialog.unreadCount <= 0 && !isRecent) {
+        if (!dialog.pinned) {
+          break;
+        }
+        continue;
+      }
+
       guestCatchups += 1;
       try {
         const recent = await client.getMessages(dialog.inputEntity ?? chatId, {
-          limit: Math.min(dialog.unreadCount + 2, 10),
+          limit: Math.min(Math.max(dialog.unreadCount + 3, 5), 10),
         });
         for (const msg of [...recent].reverse()) {
           if (
