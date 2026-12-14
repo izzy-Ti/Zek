@@ -17,6 +17,32 @@ const positiveIntWithDefault = (defaultValue: number, max?: number) => {
   return z.preprocess(emptyToUndefined, schema.default(defaultValue));
 };
 
+export const databaseUrlSchema = z.preprocess(
+  emptyToUndefined,
+  z
+    .string({ error: "DATABASE_URL is required" })
+    .trim()
+    .url("DATABASE_URL must be a valid URL")
+    .refine(
+      (url) => url.startsWith("postgres://") || url.startsWith("postgresql://"),
+      "DATABASE_URL must be a Postgres connection string",
+    ),
+);
+
+/**
+ * Validates and returns only DATABASE_URL for standalone DB scripts/helpers.
+ */
+export function getDatabaseUrl(
+  rawEnv: Record<string, string | undefined> = process.env,
+): string {
+  const result = databaseUrlSchema.safeParse(rawEnv.DATABASE_URL);
+  if (!result.success) {
+    const details = result.error.issues.map((issue) => issue.message).join("; ");
+    throw new Error(`Invalid DATABASE_URL: ${details}`);
+  }
+  return result.data;
+}
+
 export const envSchema = z.object({
   TG_API_ID: z.preprocess(
     emptyToUndefined,
@@ -58,17 +84,7 @@ export const envSchema = z.object({
     emptyToUndefined,
     z.string().trim().min(1).default("zek"),
   ),
-  DATABASE_URL: z.preprocess(
-    emptyToUndefined,
-    z
-      .string({ error: "DATABASE_URL is required" })
-      .trim()
-      .url("DATABASE_URL must be a valid URL")
-      .refine(
-        (url) => url.startsWith("postgres://") || url.startsWith("postgresql://"),
-        "DATABASE_URL must be a Postgres connection string",
-      ),
-  ),
+  DATABASE_URL: databaseUrlSchema,
   GEMINI_API_KEY: requiredString("GEMINI_API_KEY"),
   GEMINI_MODEL: requiredString("GEMINI_MODEL"),
   CRON_SECRET: requiredString("CRON_SECRET"),
