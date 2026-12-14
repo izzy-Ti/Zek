@@ -11,7 +11,12 @@ import {
   markProcessed,
 } from "./db";
 import { getEnv, type EnvConfig } from "./env";
-import { generateReply } from "./llm";
+import {
+  generateReply,
+  transcribeVoiceForCommand,
+  type MediaAttachment,
+} from "./llm";
+import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
@@ -130,15 +135,26 @@ export function splitTelegramMessage(
   return chunks;
 }
 
-async function extractReplyContext(message: Api.Message): Promise<string | undefined> {
+async function getReplyMessageSafe(
+  message: Api.Message,
+): Promise<Api.Message | undefined> {
+  if (!message.isReply) {
+    return undefined;
+  }
   try {
-    const replyMsg = await message.getReplyMessage();
-    const replyText = (replyMsg?.message ?? replyMsg?.text ?? "").trim();
-    if (replyText) {
-      return replyText;
-    }
+    return await message.getReplyMessage();
   } catch {
-    // Replied-to message may be deleted or unavailable; fall back to quoteText if present.
+    return undefined;
+  }
+}
+
+function extractTextFromReply(
+  message: Api.Message,
+  replyMsg: Api.Message | undefined,
+): string | undefined {
+  const replyText = (replyMsg?.message ?? replyMsg?.text ?? "").trim();
+  if (replyText) {
+    return replyText;
   }
 
   const replyHeader = message.replyTo as { quoteText?: string } | undefined;
@@ -185,115 +201,11 @@ async function sendChunkedReply(
   );
 }
 
-/**
- * Handles an incoming Telegram message with owner/allowlist/kill-switch checks,
- * zero-cost owner commands, deduplication, reply-context extraction, rate limits,
- * Gemini generation, and logging.
- */
-export async function handleMessage(
+async function isUnderGeminiDailyCap(
   message: Api.Message,
-  config: EnvConfig = getEnv(),
-): Promise<void> {
-  // 1. Not its own message
-  if (!message || !message.id || message.out) {
-    return;
-  }
-
-  // 2. Chat is in ALLOWED_CHAT_IDS
-  const chatId = message.chatId?.toString();
-  if (!chatId || !config.ALLOWED_CHAT_IDS.includes(chatId)) {
-    return;
-  }
-
-  // 3. Sender ID equals OWNER_ID
-  const senderId = message.senderId?.toString();
-  if (!senderId || senderId !== config.OWNER_ID) {
-    return;
-  }
-
-  // 4. Text contains trigger word as a whole word (case-insensitive)
-  const rawText = (message.message ?? message.text ?? "").trim();
-  const trigger = matchTrigger(rawText, config.TRIGGER_WORD);
-  if (!trigger) {
-    return;
-  }
-
-  const searchQuery = extractSearchQuery(trigger.commandText);
-  const useSearch = searchQuery !== null;
-  const question = useSearch ? searchQuery : trigger.promptText;
-  const command = !useSearch && trigger.commandText ? parseCommand(trigger.commandText) : null;
-
-  // 5. Kill switch is not on (still allow "zek start" and "zek status" when stopped)
-  if (await isKillSwitchOn()) {
-    if (command?.name !== "start" && command?.name !== "status") {
-      return;
-    }
-  }
-
-  // 6. Deduplicate atomically in processed table
-  const isNew = await markProcessed(chatId, message.id);
-  if (!isNew) {
-    return;
-  }
-
-  // 7. Handle owner-only commands before calling Gemini (zero LLM cost)
-  if (command) {
-    const replyText = await executeCommand(command, config);
-    if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
-      return;
-    }
-    await sendChunkedReply(message, chatId, replyText, `command=${command.name}`);
-    return;
-  }
-
-  // 8. Enforce per-minute reply limit before spending a Gemini/search call
-  if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
-    return;
-  }
-
-  // 9. Enforce search switch and daily search limit before calling Gemini
-  if (useSearch) {
-    if (!config.ENABLE_SEARCH) {
-      await log("search_disabled", `chat=${chatId} msg=${message.id}`);
-      await sendChunkedReply(
-        message,
-        chatId,
-        "Web search is currently disabled.",
-        "search_disabled",
-      );
-      return;
-    }
-
-    const searchesToday = await getCounterToday("search");
-    if (searchesToday >= config.MAX_SEARCHES_PER_DAY) {
-      await log(
-        "search_limit",
-        `chat=${chatId} msg=${message.id} searchesToday=${searchesToday}`,
-      );
-      await sendChunkedReply(
-        message,
-        chatId,
-        "Search limit reached for today",
-        "search_limit",
-      );
-      return;
-    }
-  }
-
-  // 10. Fetch replied-to message context if present
-  const contextText = message.isReply
-    ? await extractReplyContext(message)
-    : undefined;
-
-  if (!question && !contextText) {
-    const promptMsg = useSearch
-      ? `Usage: ${config.TRIGGER_WORD} search <query>`
-      : `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
-    await sendChunkedReply(message, chatId, promptMsg, "empty_prompt");
-    return;
-  }
-
-  // 11. Enforce daily Gemini call cap
+  chatId: string,
+  config: EnvConfig,
+): Promise<boolean> {
   const geminiCallsToday = await countLogsToday("gemini_call");
   if (geminiCallsToday >= config.MAX_GEMINI_CALLS_PER_DAY) {
     await log(
@@ -306,13 +218,89 @@ export async function handleMessage(
       `Daily Gemini call cap (${config.MAX_GEMINI_CALLS_PER_DAY}) reached.`,
       "spend_cap_notice",
     );
+    return false;
+  }
+  return true;
+}
+
+async function checkSearchAllowed(
+  message: Api.Message,
+  chatId: string,
+  config: EnvConfig,
+): Promise<boolean> {
+  if (!config.ENABLE_SEARCH) {
+    await log("search_disabled", `chat=${chatId} msg=${message.id}`);
+    await sendChunkedReply(
+      message,
+      chatId,
+      "Web search is currently disabled.",
+      "search_disabled",
+    );
+    return false;
+  }
+
+  const searchesToday = await getCounterToday("search");
+  if (searchesToday >= config.MAX_SEARCHES_PER_DAY) {
+    await log(
+      "search_limit",
+      `chat=${chatId} msg=${message.id} searchesToday=${searchesToday}`,
+    );
+    await sendChunkedReply(
+      message,
+      chatId,
+      "Search limit reached for today",
+      "search_limit",
+    );
+    return false;
+  }
+
+  return true;
+}
+
+async function runLlmAndReply(params: {
+  message: Api.Message;
+  chatId: string;
+  question: string;
+  contextText?: string;
+  useSearch: boolean;
+  media?: MediaAttachment;
+  config: EnvConfig;
+}): Promise<void> {
+  const { message, chatId, question, contextText, useSearch, media, config } = params;
+
+  if (useSearch && !(await checkSearchAllowed(message, chatId, config))) {
+    return;
+  }
+
+  if (!question && !contextText && !media) {
+    const promptMsg = useSearch
+      ? `Usage: ${config.TRIGGER_WORD} search <query>`
+      : `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
+    await sendChunkedReply(message, chatId, promptMsg, "empty_prompt");
+    return;
+  }
+
+  if (useSearch && !question && !contextText) {
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Usage: ${config.TRIGGER_WORD} search <query>`,
+      "empty_prompt",
+    );
+    return;
+  }
+
+  if (!(await isUnderGeminiDailyCap(message, chatId, config))) {
     return;
   }
 
   const memories = await listMemory();
+  const mediaDetail = media
+    ? ` mediaKind=${media.kind} mimeType=${media.mimeType} bytes=${media.buffer.length}`
+    : "";
   await log(
     "gemini_call",
-    `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} hasContext=${Boolean(contextText)} useSearch=${useSearch}`,
+    `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} hasContext=${Boolean(contextText)} useSearch=${useSearch}${mediaDetail}`,
   );
 
   let answer: string;
@@ -322,12 +310,13 @@ export async function handleMessage(
       contextText,
       memories,
       useSearch,
+      media,
       config,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await log("error", `chat=${chatId} msg=${message.id} llm: ${msg}`);
-    if (useSearch && (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED"))) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await log("error", `chat=${chatId} msg=${message.id} llm: ${errMsg}`);
+    if (useSearch && (errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED"))) {
       await sendChunkedReply(
         message,
         chatId,
@@ -351,6 +340,197 @@ export async function handleMessage(
     message,
     chatId,
     answer,
-    `chars=${answer.length}${useSearch ? " search=true" : ""}`,
+    `chars=${answer.length}${useSearch ? " search=true" : ""}${media ? ` media=${media.kind}` : ""}`,
   );
+}
+
+/**
+ * Handles an incoming Telegram message with owner/allowlist/kill-switch checks,
+ * zero-cost owner commands, media (photos and voice notes), deduplication,
+ * reply-context extraction, rate limits, Gemini generation, and logging.
+ */
+export async function handleMessage(
+  message: Api.Message,
+  config: EnvConfig = getEnv(),
+): Promise<void> {
+  // 1. Not its own message
+  if (!message || !message.id || message.out) {
+    return;
+  }
+
+  // 2. Chat is in ALLOWED_CHAT_IDS
+  const chatId = message.chatId?.toString();
+  if (!chatId || !config.ALLOWED_CHAT_IDS.includes(chatId)) {
+    return;
+  }
+
+  // 3. Sender ID equals OWNER_ID
+  const senderId = message.senderId?.toString();
+  if (!senderId || senderId !== config.OWNER_ID) {
+    return;
+  }
+
+  // 4. Match trigger word or captionless voice command when enabled
+  const rawText = (message.message ?? message.text ?? "").trim();
+  const directMedia = detectMessageMedia(message);
+  const isCaptionlessVoice = Boolean(directMedia?.isVoice && !rawText);
+
+  let trigger: TriggerMatch | null = null;
+  if (directMedia) {
+    if (isCaptionlessVoice) {
+      if (!config.VOICE_COMMANDS) {
+        return;
+      }
+      trigger = { promptText: "", commandText: "" };
+    } else {
+      trigger = matchTrigger(rawText, config.TRIGGER_WORD);
+      if (!trigger || trigger.commandText === null) {
+        return;
+      }
+    }
+  } else {
+    trigger = matchTrigger(rawText, config.TRIGGER_WORD);
+    if (!trigger) {
+      return;
+    }
+  }
+
+  const searchQuery = !directMedia ? extractSearchQuery(trigger.commandText) : null;
+  const useSearch = searchQuery !== null;
+  const question = useSearch ? searchQuery : trigger.promptText;
+  const command =
+    !directMedia && !useSearch && trigger.commandText
+      ? parseCommand(trigger.commandText)
+      : null;
+
+  // 5. Kill switch is not on (still allow "zek start" and "zek status" when stopped)
+  if (await isKillSwitchOn()) {
+    if (command?.name !== "start" && command?.name !== "status") {
+      return;
+    }
+  }
+
+  // 6. Deduplicate atomically in processed table
+  const isNew = await markProcessed(chatId, message.id);
+  if (!isNew) {
+    return;
+  }
+
+  // 7. Handle owner-only text commands before calling Gemini (zero LLM cost)
+  if (command) {
+    const replyText = await executeCommand(command, config);
+    if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
+      return;
+    }
+    await sendChunkedReply(message, chatId, replyText, `command=${command.name}`);
+    return;
+  }
+
+  // 8. Enforce per-minute reply limit before spending a Gemini/media/search call
+  if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
+    return;
+  }
+
+  // 9. Extract reply context and any replied-to media (when reply text starts with trigger word)
+  const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
+  const replyMedia =
+    replyMsg && trigger.commandText !== null ? detectMessageMedia(replyMsg) : null;
+  const contextText = replyMsg ? extractTextFromReply(message, replyMsg) : undefined;
+  const activeMedia = directMedia ?? replyMedia;
+
+  if (activeMedia) {
+    if (!config.ENABLE_MEDIA) {
+      await log("media_disabled", `chat=${chatId} msg=${message.id}`);
+      if (!isCaptionlessVoice) {
+        await sendChunkedReply(
+          message,
+          chatId,
+          "Media processing is currently disabled.",
+          "media_disabled",
+        );
+      }
+      return;
+    }
+
+    const downloaded = await downloadMediaWithinLimit(activeMedia, config.MAX_MEDIA_MB);
+    if (!downloaded.ok) {
+      await log(
+        "media_rejected",
+        `chat=${chatId} msg=${message.id} reason=${downloaded.reason}`,
+      );
+      await sendChunkedReply(
+        message,
+        chatId,
+        downloaded.replyMessage,
+        `media_rejected=${downloaded.reason}`,
+      );
+      return;
+    }
+
+    const mediaAttachment: MediaAttachment = {
+      kind: downloaded.kind,
+      mimeType: downloaded.mimeType,
+      buffer: downloaded.buffer,
+    };
+
+    if (isCaptionlessVoice) {
+      if (!(await isUnderGeminiDailyCap(message, chatId, config))) {
+        return;
+      }
+
+      await log(
+        "gemini_call",
+        `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} mediaKind=audio voiceCommand=true mimeType=${mediaAttachment.mimeType} bytes=${mediaAttachment.buffer.length}`,
+      );
+      const transcript = await transcribeVoiceForCommand(mediaAttachment, config);
+      const voiceTrigger = matchTrigger(transcript, config.TRIGGER_WORD);
+
+      if (!voiceTrigger || voiceTrigger.commandText === null) {
+        await log("voice_command_ignored", `chat=${chatId} msg=${message.id}`);
+        return;
+      }
+
+      const voiceCommand = parseCommand(voiceTrigger.commandText);
+      if (voiceCommand) {
+        const cmdReply = await executeCommand(voiceCommand, config);
+        await sendChunkedReply(
+          message,
+          chatId,
+          cmdReply,
+          `voiceCommand=${voiceCommand.name}`,
+        );
+        return;
+      }
+
+      const voiceSearch = extractSearchQuery(voiceTrigger.commandText);
+      await runLlmAndReply({
+        message,
+        chatId,
+        question: voiceSearch ?? voiceTrigger.commandText,
+        useSearch: voiceSearch !== null,
+        config,
+      });
+      return;
+    }
+
+    await runLlmAndReply({
+      message,
+      chatId,
+      question,
+      contextText,
+      useSearch: false,
+      media: mediaAttachment,
+      config,
+    });
+    return;
+  }
+
+  await runLlmAndReply({
+    message,
+    chatId,
+    question,
+    contextText,
+    useSearch,
+    config,
+  });
 }

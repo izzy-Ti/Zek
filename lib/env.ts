@@ -20,6 +20,15 @@ const intWithDefault = (defaultValue: number, min = 1, max?: number) => {
 const positiveIntWithDefault = (defaultValue: number, max?: number) =>
   intWithDefault(defaultValue, 1, max);
 
+const positiveNumberWithDefault = (defaultValue: number) =>
+  z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number()
+      .positive("Must be a positive number")
+      .default(defaultValue),
+  );
+
 const booleanWithDefault = (defaultValue: boolean) =>
   z.preprocess((value) => {
     const cleaned = emptyToUndefined(value);
@@ -199,6 +208,9 @@ export const envSchema = z.object({
   SYSTEM_PROMPT: z.preprocess(emptyToUndefined, z.string().trim().optional()),
   ENABLE_SEARCH: booleanWithDefault(true),
   MAX_SEARCHES_PER_DAY: intWithDefault(50, 0),
+  ENABLE_MEDIA: booleanWithDefault(true),
+  MAX_MEDIA_MB: positiveNumberWithDefault(10),
+  VOICE_COMMANDS: booleanWithDefault(false),
 });
 
 export type EnvConfig = Readonly<
