@@ -167,11 +167,11 @@ export function formatGuestDisplayName(
 }
 
 /**
- * Step 1 scripted prompt asking a new guest to write here only if urgent, otherwise contact Israel directly.
+ * Step 1 scripted prompt asking a new guest to write here only if very urgent, otherwise contact Israel directly.
  */
 export function buildGuestPromptMessage(signature: string): string {
   const sig = signature.trim() || "~From Zek";
-  return `Hey there! I'm Zek, Israel's assistant. Please write here only if it's urgent — if not, please talk to him here: @israelashenafi\n\n${sig}`;
+  return `Hey there! I'm Zek, Israel's assistant. Please write a message here ONLY if it's very urgent — if not, please talk to him directly at @israelashenafi\n\n${sig}`;
 }
 
 /**
@@ -183,15 +183,23 @@ export function buildGuestConfirmMessage(signature: string): string {
 }
 
 /**
- * Returns true when text is only a greeting with no real message for Israel yet.
+ * Returns true when text is only a greeting or ping (including leading/trailing "zek") with no urgent message yet.
  */
 export function isBareGreeting(text: string): boolean {
   const normalized = text.replace(/\s+/g, " ").trim();
   if (!normalized) {
     return false;
   }
-  return /^(?:h+e+y+|h+i+|hello+|yo+|sup+|selam+|salut|good\s+(?:morning|afternoon|evening))(?:\s+(?:zek|there|bro|man|dude))?(?:[\s,]+(?:how\s+(?:are\s+(?:u|you)|r\s+u)(?:\s+doing)?|what'?s\s+up|are\s+you\s+there))?[!.,?~]*$/i.test(
-    normalized,
+  if (/^(?:@?[a-z0-9_]*zek[a-z0-9_]*|@izzy_agent)[!.,?~]*$/i.test(normalized)) {
+    return true;
+  }
+  const withoutEdgeAddress = normalized
+    .replace(/^(?:@?[a-z0-9_]*zek[a-z0-9_]*|@izzy_agent)[\s,!.:?-]+/i, "")
+    .replace(/[\s,!.:?-]+(?:@?[a-z0-9_]*zek[a-z0-9_]*|@izzy_agent)[!.,?~]*$/i, "")
+    .trim();
+  const candidate = withoutEdgeAddress || normalized;
+  return /^(?:h+e+y+|h+i+|hello+|yo+|sup+|selam+|salut|good\s+(?:morning|afternoon|evening))(?:\s+(?:there|bro|man|dude))?(?:[\s,]+(?:how\s+(?:are\s+(?:u|you)|r\s+u)(?:\s+doing)?|what'?s\s+up|are\s+you\s+there))?[!.,?~]*$/i.test(
+    candidate,
   );
 }
 
@@ -350,10 +358,10 @@ async function deliverMessageToGuest(params: {
 
 /**
  * Handles private non-owner messages sent to Zek's own account (0 Gemini calls):
- * 1) Bare greeting ("hey zek") -> replies with Step 1 prompt asking for their message (sends nothing to owner)
- * 2) Substantive message -> sends ONE clean note ("Name (@username):\n<text>") to owner,
- *    replies "Got it, I'm going to write for Israel.", and marks state "confirmed"
- * 3) Any subsequent chatter after confirmed -> ignored cleanly (does not forward every message)
+ * 1) First contact -> always sends Step 1 prompt ("write here ONLY if very urgent, otherwise @israelashenafi"), sends nothing to owner
+ * 2) While waiting ("prompted") -> ignores repeat greetings or short acks ("ok thanks"); on first real urgent message,
+ *    sends ONE clean note ("Name (@username):\n<text>") to owner, replies "Got it, I'm going to write for Israel.", and marks "confirmed"
+ * 3) Any subsequent chatter after confirmed -> ignored cleanly
  */
 export async function handleGuestMessage(params: {
   message: Api.Message;
@@ -431,46 +439,26 @@ export async function handleGuestMessage(params: {
 
   const greetingOnly = !hasMedia && isBareGreeting(rawText);
 
+  // Step 1: Always respond to a new guest's first message with the urgent-only / @israelashenafi prompt.
   if (!currentState) {
-    if (greetingOnly) {
-      const claimedPrompt = await setKVIfMissing(stateKey, "prompted");
-      if (claimedPrompt) {
-        const promptText = buildGuestPromptMessage(config.SIGNATURE);
-        try {
-          await sendChunkedTelegramReply(
-            message,
-            chatId,
-            promptText,
-            `mode=guest_prompt user=${senderId}`,
-          );
-          await incrementCounterToday("guest");
-          await recordGuestMessage(senderId);
-          await log("guest_prompted", `user=${senderId} msg=${message.id}`);
-        } catch (err) {
-          await deleteKV(stateKey).catch(() => {});
-          throw err;
-        }
+    const claimedPrompt = await setKVIfMissing(stateKey, "prompted");
+    if (claimedPrompt) {
+      const promptText = buildGuestPromptMessage(config.SIGNATURE);
+      try {
+        await sendChunkedTelegramReply(
+          message,
+          chatId,
+          promptText,
+          `mode=guest_prompt user=${senderId}`,
+        );
+        await incrementCounterToday("guest");
+        await recordGuestMessage(senderId);
+        await log("guest_prompted", `user=${senderId} msg=${message.id}`);
+      } catch (err) {
+        await deleteKV(stateKey).catch(() => {});
+        throw err;
       }
-      return;
     }
-
-    // First message already contains their request: claim "confirmed" directly
-    const claimedDirectConfirm = await setKVIfMissing(stateKey, "confirmed");
-    if (!claimedDirectConfirm) {
-      return;
-    }
-
-    await completeGuestRelayAndConfirm({
-      message,
-      chatId,
-      senderId,
-      displayName,
-      rawText,
-      stateKey,
-      revertState: null,
-      config,
-      options,
-    });
     return;
   }
 
