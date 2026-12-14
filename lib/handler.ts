@@ -1,4 +1,5 @@
 import type { Api } from "telegram";
+import { executeCommand, parseCommand } from "./commands";
 import {
   countLogsSince,
   countLogsToday,
@@ -100,9 +101,43 @@ async function sendReplyChunks(message: Api.Message, chunks: string[]): Promise<
   }
 }
 
+async function isUnderReplyRateLimit(
+  chatId: string,
+  messageId: number,
+  config: EnvConfig,
+): Promise<boolean> {
+  const repliesLastMinute = await countLogsSince("reply", 60);
+  if (repliesLastMinute >= config.MAX_REPLIES_PER_MIN) {
+    await log(
+      "rate_limit",
+      `chat=${chatId} msg=${messageId} repliesLastMin=${repliesLastMinute}`,
+    );
+    return false;
+  }
+  return true;
+}
+
+async function sendChunkedReply(
+  message: Api.Message,
+  chatId: string,
+  text: string,
+  logDetailSuffix: string,
+): Promise<void> {
+  const chunks = splitTelegramMessage(text);
+  if (chunks.length === 0) {
+    return;
+  }
+  await sendReplyChunks(message, chunks);
+  await log(
+    "reply",
+    `chat=${chatId} msg=${message.id} chunks=${chunks.length} ${logDetailSuffix}`,
+  );
+}
+
 /**
  * Handles an incoming Telegram message with owner/allowlist/kill-switch checks,
- * deduplication, reply-context extraction, rate limits, Gemini generation, and logging.
+ * zero-cost owner commands, deduplication, reply-context extraction, rate limits,
+ * Gemini generation, and logging.
  */
 export async function handleMessage(
   message: Api.Message,
@@ -132,9 +167,13 @@ export async function handleMessage(
     return;
   }
 
-  // 5. Kill switch is not on
+  const command = parseCommand(question);
+
+  // 5. Kill switch is not on (still allow "zek start" and "zek status" when stopped)
   if (await isKillSwitchOn()) {
-    return;
+    if (command?.name !== "start" && command?.name !== "status") {
+      return;
+    }
   }
 
   // 6. Deduplicate atomically in processed table
@@ -143,39 +182,45 @@ export async function handleMessage(
     return;
   }
 
-  // 7. Enforce per-minute reply limit before spending a Gemini call
-  const repliesLastMinute = await countLogsSince("reply", 60);
-  if (repliesLastMinute >= config.MAX_REPLIES_PER_MIN) {
-    await log(
-      "rate_limit",
-      `chat=${chatId} msg=${message.id} repliesLastMin=${repliesLastMinute}`,
-    );
+  // 7. Handle owner-only commands before calling Gemini (zero LLM cost)
+  if (command) {
+    const replyText = await executeCommand(command, config);
+    if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
+      return;
+    }
+    await sendChunkedReply(message, chatId, replyText, `command=${command.name}`);
     return;
   }
 
-  // 8. Fetch replied-to message context if present
+  // 8. Enforce per-minute reply limit before spending a Gemini call
+  if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
+    return;
+  }
+
+  // 9. Fetch replied-to message context if present
   const contextText = message.isReply
     ? await extractReplyContext(message)
     : undefined;
 
   if (!question && !contextText) {
     const promptMsg = `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
-    await sendReplyChunks(message, [promptMsg]);
-    await log("reply", `chat=${chatId} msg=${message.id} empty_prompt`);
+    await sendChunkedReply(message, chatId, promptMsg, "empty_prompt");
     return;
   }
 
-  // 9. Enforce daily Gemini call cap
+  // 10. Enforce daily Gemini call cap
   const geminiCallsToday = await countLogsToday("gemini_call");
   if (geminiCallsToday >= config.MAX_GEMINI_CALLS_PER_DAY) {
     await log(
       "spend_cap",
       `chat=${chatId} msg=${message.id} geminiCallsToday=${geminiCallsToday}`,
     );
-    await sendReplyChunks(message, [
+    await sendChunkedReply(
+      message,
+      chatId,
       `Daily Gemini call cap (${config.MAX_GEMINI_CALLS_PER_DAY}) reached.`,
-    ]);
-    await log("reply", `chat=${chatId} msg=${message.id} spend_cap_notice`);
+      "spend_cap_notice",
+    );
     return;
   }
 
@@ -192,14 +237,5 @@ export async function handleMessage(
     config,
   });
 
-  const chunks = splitTelegramMessage(answer);
-  if (chunks.length === 0) {
-    return;
-  }
-
-  await sendReplyChunks(message, chunks);
-  await log(
-    "reply",
-    `chat=${chatId} msg=${message.id} chunks=${chunks.length} chars=${answer.length}`,
-  );
+  await sendChunkedReply(message, chatId, answer, `chars=${answer.length}`);
 }
