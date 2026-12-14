@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { after, connection, type NextRequest } from "next/server";
-import { getPollConfig } from "@/lib/env";
+import { getEnv } from "@/lib/env";
+import { handleMessage } from "@/lib/handler";
 import { runPollCycle } from "@/lib/poll";
 
 export const maxDuration = 300;
@@ -20,7 +21,7 @@ function isAuthorized(provided: string | null, expected: string): boolean {
 export async function GET(request: NextRequest) {
   await connection();
   const key = request.nextUrl.searchParams.get("key");
-  const config = getPollConfig();
+  const config = getEnv();
 
   if (!isAuthorized(key, config.CRON_SECRET)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -28,7 +29,7 @@ export async function GET(request: NextRequest) {
 
   after(async () => {
     try {
-      await runPollCycle(config);
+      await runPollCycle(config, (message) => handleMessage(message, config));
     } catch (err) {
       console.error("Poll cycle failed:", err);
     }
