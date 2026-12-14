@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "db:init": "tsx scripts/db-init.ts"
+    "db:init": "tsx scripts/db-init.ts",
+    "tg:login": "tsx scripts/login.ts",
+    "tg:chats": "tsx scripts/list-chats.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
