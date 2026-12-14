@@ -84,6 +84,25 @@ export async function setKVIfMissing(key: string, value: string): Promise<boolea
 }
 
 /**
+ * Atomically transitions an existing kv key from fromValue to toValue.
+ */
+export async function transitionKV(
+  key: string,
+  fromValue: string,
+  toValue: string,
+): Promise<boolean> {
+  const sql = getSql();
+  const rows = await sql`
+    UPDATE kv
+    SET value = ${toValue}, updated_at = NOW()
+    WHERE key = ${key}
+      AND value = ${fromValue}
+    RETURNING key
+  `;
+  return rows.length > 0;
+}
+
+/**
  * Deletes a key from the kv table.
  */
 export async function deleteKV(key: string): Promise<void> {
