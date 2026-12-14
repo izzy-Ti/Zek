@@ -175,39 +175,51 @@ export function buildGuestPromptMessage(signature: string): string {
 }
 
 /**
- * Step 2 scripted confirmation after forwarding a guest's message to Israel.
+ * Step 2 scripted confirmation after sending a guest's message note to Israel.
  */
 export function buildGuestConfirmMessage(signature: string): string {
   const sig = signature.trim() || "~From Zek";
-  return `Thank you! I've forwarded your message to Israel.\n\n${sig}`;
+  return `Got it, I'm going to write for Israel.\n\n${sig}`;
 }
 
 /**
- * Formats a fallback text relay message for the owner's chat when Telegram native forwarding isn't used.
+ * Returns true when text is only a greeting with no real message for Israel yet.
+ */
+export function isBareGreeting(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  return /^(?:h+e+y+|h+i+|hello+|yo+|sup+|selam+|salut|good\s+(?:morning|afternoon|evening))(?:\s+(?:zek|there|bro|man|dude))?[!.,?~]*$/i.test(
+    normalized,
+  );
+}
+
+/**
+ * Formats a concise single summary note for the owner's chat: name/username and what they want.
  */
 export function formatOwnerRelayText(
   displayName: string,
   senderId: string,
   text: string,
 ): string {
-  const cleanName = displayName.replace(/\s+/g, " ").trim();
+  const cleanName = displayName.replace(/\s+/g, " ").trim() || `User ${senderId}`;
   const body = text.trim() || "[attachment]";
   const clipped =
     body.length <= MAX_FORWARD_TEXT_PREVIEW
       ? body
       : `${body.slice(0, MAX_FORWARD_TEXT_PREVIEW - 3).trimEnd()}...`;
-  return `Message from ${cleanName} [${senderId}]:\n${clipped}`;
+  return `${cleanName}:\n${clipped}`;
 }
 
 /**
- * Sends a guest relay bubble (text + optional forwarded media) to the owner via TelegramClient.
+ * Sends a single clean summary note (name, username, and message) to the owner via TelegramClient.
  */
 export async function sendGuestForwardToOwnerViaClient(
   client: TelegramClient,
   ownerPeer: EntityLike,
   params: GuestForwardToOwnerParams & { fromPeer?: EntityLike },
 ): Promise<number[]> {
-  const ids: number[] = [];
   const relayText = formatOwnerRelayText(
     params.displayName,
     params.senderId,
@@ -218,29 +230,7 @@ export async function sendGuestForwardToOwnerViaClient(
     parseMode: "html",
     linkPreview: false,
   });
-  if (textSent?.id) {
-    ids.push(textSent.id);
-  }
-
-  if ((params.message as { media?: unknown }).media) {
-    try {
-      const fromPeer =
-        params.fromPeer ?? params.message.inputChat ?? params.chatId;
-      const forwarded = await client.forwardMessages(ownerPeer, {
-        messages: [params.message.id],
-        fromPeer,
-      });
-      for (const fwd of forwarded) {
-        if (fwd?.id) {
-          ids.push(fwd.id);
-        }
-      }
-    } catch {
-      // Text relay message above already delivered sender + attachment notice.
-    }
-  }
-
-  return ids;
+  return textSent?.id ? [textSent.id] : [];
 }
 
 /**
@@ -343,9 +333,10 @@ async function deliverMessageToGuest(params: {
 
 /**
  * Handles private non-owner messages sent to Zek's own account (0 Gemini calls):
- * 1) First contact -> replies ONLY with Step 1 prompt ("put your message here"), does not spam owner with "hey zek"
- * 2) Second message -> forwards user's real message to owner AND sends Step 2 confirmation ("Thank you!")
- * 3) Follow-up messages -> silently forwards to owner without extra replies to the guest
+ * 1) Bare greeting ("hey zek") -> replies with Step 1 prompt asking for their message (sends nothing to owner)
+ * 2) Substantive message -> sends ONE clean note ("Name (@username):\n<text>") to owner,
+ *    replies "Got it, I'm going to write for Israel.", and marks state "confirmed"
+ * 3) Any subsequent chatter after confirmed -> ignored cleanly (does not forward every message)
  */
 export async function handleGuestMessage(params: {
   message: Api.Message;
@@ -377,6 +368,12 @@ export async function handleGuestMessage(params: {
 
   const isNew = await markProcessed(chatId, message.id);
   if (!isNew) {
+    return;
+  }
+
+  const stateKey = `${GUEST_STATE_KV_PREFIX}${senderId}`;
+  const currentState = (await getKV(stateKey))?.trim();
+  if (currentState === "confirmed") {
     return;
   }
 
@@ -415,33 +412,98 @@ export async function handleGuestMessage(params: {
   };
   await setKV(`${GUEST_PROFILE_KV_PREFIX}${senderId}`, JSON.stringify(profile));
 
-  const stateKey = `${GUEST_STATE_KV_PREFIX}${senderId}`;
-  const claimedPrompt = await setKVIfMissing(stateKey, "prompted");
+  const greetingOnly = !hasMedia && isBareGreeting(rawText);
 
-  // Step 1: First knock -> send fixed prompt asking them to write their message for Israel
-  if (claimedPrompt) {
-    const promptText = buildGuestPromptMessage(config.SIGNATURE);
-    try {
-      await sendChunkedTelegramReply(
-        message,
-        chatId,
-        promptText,
-        `mode=guest_prompt user=${senderId}`,
-      );
-      await incrementCounterToday("guest");
-      await recordGuestMessage(senderId);
-      await log("guest_prompted", `user=${senderId} msg=${message.id}`);
-    } catch (err) {
-      await deleteKV(stateKey).catch(() => {});
-      throw err;
+  if (!currentState) {
+    if (greetingOnly) {
+      const claimedPrompt = await setKVIfMissing(stateKey, "prompted");
+      if (claimedPrompt) {
+        const promptText = buildGuestPromptMessage(config.SIGNATURE);
+        try {
+          await sendChunkedTelegramReply(
+            message,
+            chatId,
+            promptText,
+            `mode=guest_prompt user=${senderId}`,
+          );
+          await incrementCounterToday("guest");
+          await recordGuestMessage(senderId);
+          await log("guest_prompted", `user=${senderId} msg=${message.id}`);
+        } catch (err) {
+          await deleteKV(stateKey).catch(() => {});
+          throw err;
+        }
+      }
+      return;
     }
+
+    // First message already contains their request: claim "confirmed" directly
+    const claimedDirectConfirm = await setKVIfMissing(stateKey, "confirmed");
+    if (!claimedDirectConfirm) {
+      return;
+    }
+
+    await completeGuestRelayAndConfirm({
+      message,
+      chatId,
+      senderId,
+      displayName,
+      rawText,
+      stateKey,
+      revertState: null,
+      config,
+      options,
+    });
     return;
   }
 
-  // Step 2 & follow-ups: Forward their actual message to Israel
-  const claimedConfirm = await transitionKV(stateKey, "prompted", "confirmed");
-  await recordGuestMessage(senderId);
+  // currentState === "prompted": ignore repeat bare greetings until they write what they want
+  if (greetingOnly) {
+    return;
+  }
 
+  const claimedConfirm = await transitionKV(stateKey, "prompted", "confirmed");
+  if (!claimedConfirm) {
+    return;
+  }
+
+  await completeGuestRelayAndConfirm({
+    message,
+    chatId,
+    senderId,
+    displayName,
+    rawText,
+    stateKey,
+    revertState: "prompted",
+    config,
+    options,
+  });
+}
+
+async function completeGuestRelayAndConfirm(params: {
+  message: Api.Message;
+  chatId: string;
+  senderId: string;
+  displayName: string;
+  rawText: string;
+  stateKey: string;
+  revertState: string | null;
+  config: EnvConfig;
+  options?: GuestHandlerOptions;
+}): Promise<void> {
+  const {
+    message,
+    chatId,
+    senderId,
+    displayName,
+    rawText,
+    stateKey,
+    revertState,
+    config,
+    options,
+  } = params;
+
+  await recordGuestMessage(senderId);
   try {
     const ownerMsgIds = await deliverGuestForwardToOwner({
       message,
@@ -464,14 +526,15 @@ export async function handleGuestMessage(params: {
         setKV(`${GUEST_FWD_KV_PREFIX}${ownerId}`, serializedRef),
       ),
     );
-
     await log(
       "guest_forwarded",
       `user=${senderId} msg=${message.id} ownerMsgs=${ownerMsgIds.join(",") || "none"}`,
     );
   } catch (err) {
-    if (claimedConfirm) {
-      await setKV(stateKey, "prompted").catch(() => {});
+    if (revertState === null) {
+      await deleteKV(stateKey).catch(() => {});
+    } else {
+      await setKV(stateKey, revertState).catch(() => {});
     }
     const errMsg = err instanceof Error ? err.message : String(err);
     await log(
@@ -481,18 +544,15 @@ export async function handleGuestMessage(params: {
     return;
   }
 
-  // Send Step 2 fixed confirmation only once
-  if (claimedConfirm) {
-    const confirmText = buildGuestConfirmMessage(config.SIGNATURE);
-    await sendChunkedTelegramReply(
-      message,
-      chatId,
-      confirmText,
-      `mode=guest_confirm user=${senderId}`,
-    );
-    await incrementCounterToday("guest");
-    await log("guest_confirmed", `user=${senderId} msg=${message.id}`);
-  }
+  const confirmText = buildGuestConfirmMessage(config.SIGNATURE);
+  await sendChunkedTelegramReply(
+    message,
+    chatId,
+    confirmText,
+    `mode=guest_confirm user=${senderId}`,
+  );
+  await incrementCounterToday("guest");
+  await log("guest_confirmed", `user=${senderId} msg=${message.id}`);
 }
 
 function parseJsonSafe<T>(raw: string | null): T | null {
