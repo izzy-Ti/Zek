@@ -5,11 +5,19 @@ import { log } from "./db";
 import { getPollConfig, type PollConfig } from "./env";
 import {
   closeTelegramClient,
-  createTelegramClient,
-  resolveSessionString,
+  getAgentClient,
+  getPersonalClient,
+  type ReadOnlyPersonalClient,
 } from "./telegram";
 
-export type PollMessageHandler = (message: Api.Message) => Promise<void> | void;
+export type PollMessageContext = {
+  personalClient: ReadOnlyPersonalClient | null;
+};
+
+export type PollMessageHandler = (
+  message: Api.Message,
+  context?: PollMessageContext,
+) => Promise<void> | void;
 
 const CATCHUP_LIMIT_PER_CHAT = 20;
 
@@ -36,6 +44,7 @@ export async function runPollCycle(
   await log("run_start", `run=${runId} runSeconds=${config.RUN_SECONDS}`);
 
   let client: TelegramClient | undefined;
+  let personalClient: ReadOnlyPersonalClient | null = null;
   let handlerAttached = false;
   const pendingHandlers = new Set<Promise<void>>();
   const eventBuilder = new NewMessage({});
@@ -44,7 +53,7 @@ export async function runPollCycle(
     if (!onMessage) {
       return;
     }
-    await onMessage(message);
+    await onMessage(message, { personalClient });
   };
 
   const onNewMessage = (event: NewMessageEvent) => {
@@ -60,16 +69,28 @@ export async function runPollCycle(
   };
 
   try {
-    const sessionString = await resolveSessionString();
-    client = createTelegramClient(sessionString);
-    await client.connect();
+    const [agentSettled, personalSettled] = await Promise.allSettled([
+      getAgentClient(),
+      config.ENABLE_PERSONAL
+        ? getPersonalClient(config)
+        : Promise.resolve(null),
+    ]);
 
-    if (!(await client.checkAuthorization())) {
-      throw new Error("Telegram session is not authorized. Run npm run tg:login again.");
+    if (personalSettled.status === "fulfilled") {
+      personalClient = personalSettled.value;
+    } else {
+      await log(
+        "error",
+        `run=${runId} personal_client: ${formatError(personalSettled.reason)}`,
+      ).catch(() => {});
     }
 
-    // Initialize self peer and populate dialog entity cache for numeric chat IDs.
-    await client.getMe();
+    if (agentSettled.status === "rejected") {
+      throw agentSettled.reason;
+    }
+    client = agentSettled.value;
+
+    // Populate agent dialog entity cache for numeric chat IDs.
     const dialogs = await client.getDialogs({ limit: 100 });
     const dialogById = new Map(
       dialogs
@@ -120,12 +141,13 @@ export async function runPollCycle(
     if (pendingHandlers.size > 0) {
       await Promise.allSettled(pendingHandlers);
     }
-    if (client) {
-      await closeTelegramClient(client);
-    }
+    await Promise.allSettled([
+      client ? closeTelegramClient(client) : Promise.resolve(),
+      personalClient ? personalClient.disconnect() : Promise.resolve(),
+    ]);
     await log(
       "run_end",
-      `run=${runId} durationMs=${Date.now() - startedAt}`,
+      `run=${runId} durationMs=${Date.now() - startedAt} personal=${Boolean(personalClient)}`,
     ).catch(() => {});
   }
 }

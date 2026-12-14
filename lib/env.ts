@@ -150,6 +150,12 @@ const requiredAllowedChatIdsSchema = z.preprocess(
 const cronSecretSchema = requiredString("CRON_SECRET");
 const runSecondsSchema = positiveIntWithDefault(270, 299);
 
+export const ALWAYS_BLOCKED_CHAT_ID = "777000";
+
+const blockedChatIdsSchema = z
+  .preprocess(emptyToUndefined, chatIdArraySchema.optional())
+  .transform((ids) => Array.from(new Set([ALWAYS_BLOCKED_CHAT_ID, ...(ids ?? [])])));
+
 const googleOAuthCredentialsSchema = z.object({
   GOOGLE_CLIENT_ID: requiredString("GOOGLE_CLIENT_ID"),
   GOOGLE_CLIENT_SECRET: requiredString("GOOGLE_CLIENT_SECRET"),
@@ -178,6 +184,8 @@ const pollEnvSchema = z.object({
   TG_API_ID: tgApiIdSchema,
   TG_API_HASH: tgApiHashSchema,
   TG_SESSION: tgSessionSchema,
+  ENABLE_PERSONAL: booleanWithDefault(true),
+  TG_PERSONAL_SESSION: tgSessionSchema,
   ALLOWED_CHAT_IDS: optionalAllowedChatIdsSchema,
   DATABASE_URL: databaseUrlSchema,
   CRON_SECRET: cronSecretSchema,
@@ -263,11 +271,16 @@ export const envSchema = z.object({
   ),
   PENDING_TTL_MINUTES: positiveIntWithDefault(30),
   MAX_EMAILS_PER_DAY: intWithDefault(10, 0),
+  ENABLE_PERSONAL: booleanWithDefault(true),
+  TG_PERSONAL_SESSION: tgSessionSchema,
+  BLOCKED_CHAT_IDS: blockedChatIdsSchema,
+  MAX_READ_MESSAGES: positiveIntWithDefault(100, 500),
 });
 
 export type EnvConfig = Readonly<
-  Omit<z.infer<typeof envSchema>, "ALLOWED_CHAT_IDS"> & {
+  Omit<z.infer<typeof envSchema>, "ALLOWED_CHAT_IDS" | "BLOCKED_CHAT_IDS"> & {
     ALLOWED_CHAT_IDS: readonly string[];
+    BLOCKED_CHAT_IDS: readonly string[];
   }
 >;
 
@@ -286,6 +299,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined> = process.en
   return Object.freeze({
     ...result.data,
     ALLOWED_CHAT_IDS: Object.freeze([...result.data.ALLOWED_CHAT_IDS]),
+    BLOCKED_CHAT_IDS: Object.freeze([...result.data.BLOCKED_CHAT_IDS]),
   });
 }
 

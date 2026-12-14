@@ -29,7 +29,11 @@ export async function GET(request: NextRequest) {
 
   after(async () => {
     try {
-      await runPollCycle(config, (message) => handleMessage(message, config));
+      await runPollCycle(config, (message, context) =>
+        handleMessage(message, config, {
+          personalClient: context?.personalClient,
+        }),
+      );
     } catch (err) {
       console.error("Poll cycle failed:", err);
     }
