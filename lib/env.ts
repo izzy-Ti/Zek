@@ -136,6 +136,11 @@ const optionalAllowedChatIdsSchema = z.preprocess(
   chatIdArraySchema.default([]),
 );
 
+const optionalOwnerChannelIdsSchema = z.preprocess(
+  emptyToUndefined,
+  chatIdArraySchema.default([]),
+);
+
 const requiredAllowedChatIdsSchema = z.preprocess(
   emptyToUndefined,
   z
@@ -232,6 +237,7 @@ export const envSchema = z.object({
       .regex(/^\d+$/, "OWNER_ID must be a numeric Telegram user ID"),
   ),
   ALLOWED_CHAT_IDS: requiredAllowedChatIdsSchema,
+  OWNER_CHANNEL_IDS: optionalOwnerChannelIdsSchema,
   TRIGGER_WORD: z.preprocess(
     emptyToUndefined,
     z.string().trim().min(1).default("zek"),
@@ -294,8 +300,12 @@ export const envSchema = z.object({
 });
 
 export type EnvConfig = Readonly<
-  Omit<z.infer<typeof envSchema>, "ALLOWED_CHAT_IDS" | "BLOCKED_CHAT_IDS"> & {
+  Omit<
+    z.infer<typeof envSchema>,
+    "ALLOWED_CHAT_IDS" | "OWNER_CHANNEL_IDS" | "BLOCKED_CHAT_IDS"
+  > & {
     ALLOWED_CHAT_IDS: readonly string[];
+    OWNER_CHANNEL_IDS: readonly string[];
     BLOCKED_CHAT_IDS: readonly string[];
   }
 >;
@@ -315,6 +325,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined> = process.en
   return Object.freeze({
     ...result.data,
     ALLOWED_CHAT_IDS: Object.freeze([...result.data.ALLOWED_CHAT_IDS]),
+    OWNER_CHANNEL_IDS: Object.freeze([...result.data.OWNER_CHANNEL_IDS]),
     BLOCKED_CHAT_IDS: Object.freeze([...result.data.BLOCKED_CHAT_IDS]),
   });
 }
