@@ -7,6 +7,18 @@ import { formatTelegramHtml, splitTelegramMessage } from "../telegram-format";
 
 export const SELF_CHANNEL_POST_KV_PREFIX = "self_channel_post:";
 
+const CHANNEL_PUBLISH_PHRASE_REGEX = /\b(?:tell\s+us\s+here|send\s+it\s+here)\b/i;
+
+/**
+ * Returns true only when the owner's own message explicitly uses "tell us here" or "send it here".
+ */
+export function hasChannelPublishPhrase(text?: string): boolean {
+  if (!text) {
+    return false;
+  }
+  return CHANNEL_PUBLISH_PHRASE_REGEX.test(text);
+}
+
 export type ChannelPostSender = (params: {
   channelId: string;
   text: string;
@@ -34,7 +46,7 @@ export const CHANNEL_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "postToChannel",
     description:
-      "Publish a post directly to Israel's Telegram channel (@Atomic_izzy). ONLY use this when Israel explicitly asks in <owner_question> to post or publish to his channel. Do NOT include ~From Zek yourself (it is appended automatically). If Israel only asks for ideas, captions, replies, or a draft without asking to post it, reply in chat instead.",
+      "Publish a post directly to Israel's Telegram channel (@Atomic_izzy). ONLY use this when Israel explicitly writes 'tell us here' or 'send it here' in <owner_question>. Omit 'tell us here', 'send it here', and '~From Zek' from the post text (~From Zek is appended automatically). Otherwise, reply only in the comments/chat without calling this tool.",
     parameters: {
       type: Type.OBJECT,
       properties: {

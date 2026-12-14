@@ -39,6 +39,7 @@ import {
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "./telegram-format";
 import {
+  hasChannelPublishPhrase,
   isSelfChannelSignaturePost,
   SELF_CHANNEL_POST_KV_PREFIX,
   type ChannelPostSender,
@@ -578,13 +579,24 @@ async function runLlmAndReply(params: {
   question: string;
   contextText?: string;
   useSearch: boolean;
+  allowChannelPublish?: boolean;
   media?: MediaAttachment;
   mode: AgentMode;
   config: EnvConfig;
   options?: HandleMessageOptions;
 }): Promise<void> {
-  const { message, chatId, question, contextText, useSearch, media, mode, config, options } =
-    params;
+  const {
+    message,
+    chatId,
+    question,
+    contextText,
+    useSearch,
+    allowChannelPublish,
+    media,
+    mode,
+    config,
+    options,
+  } = params;
 
   if (useSearch && !(await checkSearchAllowed(message, chatId, config))) {
     return;
@@ -655,7 +667,7 @@ async function runLlmAndReply(params: {
       mode,
       enableEmailTools: mode === "owner" && !useSearch,
       enableDmTools: mode === "owner" && !useSearch,
-      enableChannelTools: mode === "owner" && !useSearch,
+      enableChannelTools: mode === "owner" && !useSearch && Boolean(allowChannelPublish),
       gmailService: options?.gmailService,
       personalClient: options?.personalClient,
       postToChannel: options?.postToChannel,
@@ -839,6 +851,7 @@ export async function handleMessage(
   const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
   if (
     !isGroupChat &&
+    !hasChannelPublishPhrase(rawText) &&
     (await tryHandleOwnerGuestRelay({
       message,
       chatId,
@@ -945,6 +958,7 @@ export async function handleMessage(
         chatId,
         question: voiceSearch ?? voiceTrigger.commandText,
         useSearch: voiceSearch !== null,
+        allowChannelPublish: hasChannelPublishPhrase(voiceTrigger.commandText),
         mode,
         config,
         options,
@@ -958,6 +972,7 @@ export async function handleMessage(
       question,
       contextText,
       useSearch: false,
+      allowChannelPublish: hasChannelPublishPhrase(rawText),
       media: mediaAttachment,
       mode,
       config,
@@ -972,6 +987,7 @@ export async function handleMessage(
     question,
     contextText,
     useSearch,
+    allowChannelPublish: hasChannelPublishPhrase(rawText),
     mode,
     config,
     options,
