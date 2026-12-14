@@ -20,8 +20,9 @@ import {
   markProcessed,
   updatePendingActionStatus,
 } from "./db";
-import { getEnv, type EnvConfig } from "./env";
+import { ALWAYS_BLOCKED_CHAT_ID, getEnv, type EnvConfig } from "./env";
 import { sendEmail as gmailSendEmail, type GmailConfig } from "./gmail";
+import { handleGuestMessage, type GuestHandlerOptions } from "./guest";
 import {
   generateReply,
   transcribeVoiceForCommand,
@@ -31,12 +32,18 @@ import {
 import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
 import { webSearch, type SearchResult } from "./search";
 import type { ReadOnlyPersonalClient } from "./telegram";
-import { formatTelegramHtml } from "./telegram-format";
+import {
+  sendChunkedTelegramReply as sendChunkedReply,
+  splitTelegramMessage,
+  TELEGRAM_MAX_MESSAGE_LENGTH,
+} from "./telegram-format";
 import {
   PENDING_EMAIL_TYPE,
   type EmailToolGmailService,
   type PendingEmailPayload,
 } from "./tools/email";
+
+export { splitTelegramMessage, TELEGRAM_MAX_MESSAGE_LENGTH };
 
 export type EmailSender = (
   to: string,
@@ -46,13 +53,11 @@ export type EmailSender = (
   config?: GmailConfig,
 ) => Promise<{ id: string; threadId?: string }>;
 
-export type HandleMessageOptions = {
+export type HandleMessageOptions = GuestHandlerOptions & {
   gmailService?: EmailToolGmailService;
   emailSender?: EmailSender;
   personalClient?: ReadOnlyPersonalClient | null;
 };
-
-export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
 export type TriggerMatch = {
   promptText: string;
@@ -125,50 +130,6 @@ export function extractTriggeredPrompt(
   return matchTrigger(text, triggerWord)?.promptText ?? null;
 }
 
-/**
- * Splits a reply into chunks within Telegram's 4096-character limit,
- * preferring newline or space boundaries when available.
- */
-export function splitTelegramMessage(
-  text: string,
-  maxLength: number = TELEGRAM_MAX_MESSAGE_LENGTH,
-): string[] {
-  const normalized = text.trim();
-  if (!normalized) {
-    return [];
-  }
-  if (normalized.length <= maxLength) {
-    return [normalized];
-  }
-
-  const chunks: string[] = [];
-  let remaining = normalized;
-  const minSplitPoint = Math.floor(maxLength / 2);
-
-  while (remaining.length > maxLength) {
-    const window = remaining.slice(0, maxLength);
-    let splitAt = window.lastIndexOf("\n");
-    if (splitAt < minSplitPoint) {
-      splitAt = window.lastIndexOf(" ");
-    }
-    if (splitAt < minSplitPoint) {
-      splitAt = maxLength;
-    }
-
-    const chunk = remaining.slice(0, splitAt).trimEnd();
-    if (chunk) {
-      chunks.push(chunk);
-    }
-    remaining = remaining.slice(splitAt).trimStart();
-  }
-
-  if (remaining) {
-    chunks.push(remaining);
-  }
-
-  return chunks;
-}
-
 async function getReplyMessageSafe(
   message: Api.Message,
 ): Promise<Api.Message | undefined> {
@@ -196,16 +157,6 @@ function extractTextFromReply(
   return quoteText || undefined;
 }
 
-async function sendReplyChunks(message: Api.Message, chunks: string[]): Promise<void> {
-  for (const chunk of chunks) {
-    await message.reply({
-      message: formatTelegramHtml(chunk),
-      parseMode: "html",
-      linkPreview: false,
-    });
-  }
-}
-
 async function isUnderReplyRateLimit(
   chatId: string,
   messageId: number,
@@ -220,23 +171,6 @@ async function isUnderReplyRateLimit(
     return false;
   }
   return true;
-}
-
-async function sendChunkedReply(
-  message: Api.Message,
-  chatId: string,
-  text: string,
-  logDetailSuffix: string,
-): Promise<void> {
-  const chunks = splitTelegramMessage(text);
-  if (chunks.length === 0) {
-    return;
-  }
-  await sendReplyChunks(message, chunks);
-  await log(
-    "reply",
-    `chat=${chatId} msg=${message.id} chunks=${chunks.length} ${logDetailSuffix}`,
-  );
 }
 
 async function isUnderGeminiDailyCap(
@@ -686,15 +620,46 @@ export async function handleMessage(
     return;
   }
 
-  // 2. Chat is in ALLOWED_CHAT_IDS
   const chatId = message.chatId?.toString();
-  if (!chatId || !config.ALLOWED_CHAT_IDS.includes(chatId)) {
+  const senderId = message.senderId?.toString();
+  if (!chatId || !senderId) {
     return;
   }
 
-  // 3. Sender ID equals OWNER_ID (owner mode only)
-  const senderId = message.senderId?.toString();
-  if (!senderId || senderId !== config.OWNER_ID) {
+  // Never interact with blocked chats (including Telegram service chat 777000)
+  const blockedSet = new Set([
+    ALWAYS_BLOCKED_CHAT_ID,
+    ...config.BLOCKED_CHAT_IDS,
+  ]);
+  if (blockedSet.has(chatId) || blockedSet.has(senderId)) {
+    return;
+  }
+
+  // 2. Route private messages from non-owners to guest handler (never groups/channels)
+  if (senderId !== config.OWNER_ID) {
+    const isPrivateDm =
+      message.isPrivate === true &&
+      !message.isGroup &&
+      !message.isChannel &&
+      !chatId.startsWith("-") &&
+      chatId === senderId;
+
+    if (!isPrivateDm) {
+      return;
+    }
+
+    await handleGuestMessage({
+      message,
+      chatId,
+      senderId,
+      config,
+      options,
+    });
+    return;
+  }
+
+  // 3. Owner messages must be in ALLOWED_CHAT_IDS
+  if (!config.ALLOWED_CHAT_IDS.includes(chatId)) {
     return;
   }
   const mode: AgentMode = "owner";

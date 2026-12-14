@@ -44,3 +44,12 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 
 CREATE INDEX IF NOT EXISTS pending_actions_type_status_created_idx
   ON pending_actions (type, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS guest_log (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS guest_log_user_time_idx
+  ON guest_log (user_id, created_at DESC);
