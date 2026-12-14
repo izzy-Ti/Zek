@@ -13,26 +13,59 @@ import { generateReply } from "./llm";
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
+export type TriggerMatch = {
+  promptText: string;
+  commandText: string | null;
+};
+
 /**
- * Checks whether message text starts with the trigger word (case-insensitive)
- * on a word boundary and returns the remaining prompt text, or null if unmatched.
+ * Matches when message text contains the trigger word anywhere as a whole word (case-insensitive).
+ * When the message starts with the trigger word, commandText holds the trailing text for owner commands.
  */
-export function extractTriggeredPrompt(
+export function matchTrigger(
   text: string,
   triggerWord: string,
-): string | null {
+): TriggerMatch | null {
   const trimmed = text.trim();
   const escaped = triggerWord.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (!escaped || !trimmed) {
     return null;
   }
-  const match = trimmed.match(
+
+  const startMatch = trimmed.match(
     new RegExp(`^${escaped}(?:$|[\\s,:;.!?]+([\\s\\S]*))$`, "i"),
   );
-  if (!match) {
+  if (startMatch) {
+    const trailing = (startMatch[1] ?? "").trim();
+    return {
+      promptText: trailing,
+      commandText: trailing,
+    };
+  }
+
+  const anywhereRegex = new RegExp(
+    `(?:^|[^\\p{L}\\p{N}_])${escaped}(?=$|[^\\p{L}\\p{N}_])`,
+    "iu",
+  );
+  if (!anywhereRegex.test(trimmed)) {
     return null;
   }
-  return (match[1] ?? "").trim();
+
+  return {
+    promptText: trimmed,
+    commandText: null,
+  };
+}
+
+/**
+ * Checks whether message text contains the trigger word (case-insensitive)
+ * on a word boundary and returns the prompt text, or null if unmatched.
+ */
+export function extractTriggeredPrompt(
+  text: string,
+  triggerWord: string,
+): string | null {
+  return matchTrigger(text, triggerWord)?.promptText ?? null;
 }
 
 /**
@@ -160,14 +193,15 @@ export async function handleMessage(
     return;
   }
 
-  // 4. Text starts with trigger word (case-insensitive)
+  // 4. Text contains trigger word as a whole word (case-insensitive)
   const rawText = (message.message ?? message.text ?? "").trim();
-  const question = extractTriggeredPrompt(rawText, config.TRIGGER_WORD);
-  if (question === null) {
+  const trigger = matchTrigger(rawText, config.TRIGGER_WORD);
+  if (!trigger) {
     return;
   }
 
-  const command = parseCommand(question);
+  const question = trigger.promptText;
+  const command = trigger.commandText ? parseCommand(trigger.commandText) : null;
 
   // 5. Kill switch is not on (still allow "zek start" and "zek status" when stopped)
   if (await isKillSwitchOn()) {
