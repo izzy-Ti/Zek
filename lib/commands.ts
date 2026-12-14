@@ -16,7 +16,10 @@ export type ParsedCommand =
   | { name: "status" }
   | { name: "memories" }
   | { name: "remember"; text: string }
-  | { name: "forget"; idText: string };
+  | { name: "forget"; idText: string }
+  | { name: "email_yes"; draftId?: number }
+  | { name: "email_no"; draftId?: number }
+  | { name: "email_edit"; instruction: string };
 
 /**
  * Parses an owner command from the prompt text after the trigger word.
@@ -51,17 +54,50 @@ export function parseCommand(prompt: string): ParsedCommand | null {
     return { name: "forget", idText: (forgetMatch[1] ?? "").trim() };
   }
 
+  const yesMatch = trimmed.match(/^yes(?:\s+#?([1-9]\d*))?$/i);
+  if (yesMatch) {
+    return {
+      name: "email_yes",
+      draftId: yesMatch[1] ? Number(yesMatch[1]) : undefined,
+    };
+  }
+
+  const noMatch = trimmed.match(/^no(?:\s+#?([1-9]\d*))?$/i);
+  if (noMatch) {
+    return {
+      name: "email_no",
+      draftId: noMatch[1] ? Number(noMatch[1]) : undefined,
+    };
+  }
+
+  const editMatch = trimmed.match(/^edit(?:\s+([\s\S]*))?$/i);
+  if (editMatch) {
+    return {
+      name: "email_edit",
+      instruction: (editMatch[1] ?? "").trim(),
+    };
+  }
+
   return null;
 }
 
+export type OwnerTextCommand = Exclude<
+  ParsedCommand,
+  { name: "email_yes" } | { name: "email_no" } | { name: "email_edit" }
+>;
+
 /**
- * Executes an owner-only command without calling Gemini.
+ * Executes a stateless/KV/memory owner-only command without calling Gemini.
  */
 export async function executeCommand(
-  command: ParsedCommand,
+  command: OwnerTextCommand,
   config: Pick<
     EnvConfig,
-    "TRIGGER_WORD" | "MAX_GEMINI_CALLS_PER_DAY" | "ENABLE_SEARCH" | "MAX_SEARCHES_PER_DAY"
+    | "TRIGGER_WORD"
+    | "MAX_GEMINI_CALLS_PER_DAY"
+    | "ENABLE_SEARCH"
+    | "MAX_SEARCHES_PER_DAY"
+    | "MAX_EMAILS_PER_DAY"
   >,
 ): Promise<string> {
   switch (command.name) {
@@ -74,17 +110,20 @@ export async function executeCommand(
       return "Zek is now ON.";
     }
     case "status": {
-      const [stopped, repliesToday, geminiCallsToday, searchesToday] = await Promise.all([
-        isKillSwitchOn(),
-        countLogsToday("reply"),
-        countLogsToday("gemini_call"),
-        getCounterToday("search"),
-      ]);
+      const [stopped, repliesToday, geminiCallsToday, searchesToday, emailsToday] =
+        await Promise.all([
+          isKillSwitchOn(),
+          countLogsToday("reply"),
+          countLogsToday("gemini_call"),
+          getCounterToday("search"),
+          getCounterToday("email"),
+        ]);
       return [
         `Status: ${stopped ? "OFF" : "ON"}`,
         `Replies today: ${repliesToday}`,
         `Gemini calls today: ${geminiCallsToday} / ${config.MAX_GEMINI_CALLS_PER_DAY}`,
         `Searches today: ${searchesToday} / ${config.MAX_SEARCHES_PER_DAY}${config.ENABLE_SEARCH ? "" : " (disabled)"}`,
+        `Emails today: ${emailsToday} / ${config.MAX_EMAILS_PER_DAY}`,
       ].join("\n");
     }
     case "remember": {

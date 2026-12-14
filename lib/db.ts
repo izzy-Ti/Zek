@@ -14,6 +14,21 @@ export type LogEntry = {
   detail: string;
 };
 
+export type PendingActionStatus =
+  | "pending"
+  | "sending"
+  | "sent"
+  | "cancelled"
+  | "expired";
+
+export type PendingAction<TPayload = Record<string, unknown>> = {
+  id: number;
+  type: string;
+  payload: TPayload;
+  status: PendingActionStatus;
+  created_at: Date;
+};
+
 let cachedUrl: string | undefined;
 let cachedSql: NeonQueryFunction<false, false> | undefined;
 
@@ -197,6 +212,160 @@ export async function incrementCounterToday(kind: string): Promise<number> {
     RETURNING count
   `;
   return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Inserts a new pending approval action and returns the saved row.
+ */
+export async function createPendingAction<TPayload>(
+  type: string,
+  payload: TPayload,
+): Promise<PendingAction<TPayload>> {
+  const sql = getSql();
+  const serialized = JSON.stringify(payload);
+  const rows = await sql`
+    INSERT INTO pending_actions (type, payload, status)
+    VALUES (${type}, ${serialized}::jsonb, 'pending')
+    RETURNING id, type, payload, status, created_at
+  `;
+
+  const row = rows[0];
+  return mapPendingActionRow<TPayload>(row);
+}
+
+function mapPendingActionRow<TPayload>(
+  row: Record<string, unknown>,
+): PendingAction<TPayload> {
+  const parsedPayload =
+    typeof row.payload === "string"
+      ? (JSON.parse(row.payload) as TPayload)
+      : (row.payload as TPayload);
+  return {
+    id: Number(row.id),
+    type: String(row.type),
+    payload: parsedPayload,
+    status: String(row.status) as PendingActionStatus,
+    created_at: new Date(String(row.created_at)),
+  };
+}
+
+/**
+ * Marks pending actions older than ttlMinutes as expired and returns how many rows expired.
+ */
+export async function expireStalePendingActions(
+  type: string,
+  ttlMinutes: number,
+): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    UPDATE pending_actions
+    SET status = 'expired'
+    WHERE type = ${type}
+      AND status = 'pending'
+      AND created_at < NOW() - (${ttlMinutes} * INTERVAL '1 minute')
+    RETURNING id
+  `;
+  return rows.length;
+}
+
+/**
+ * Loads the latest pending action of a given type within ttlMinutes (expiring older ones first).
+ */
+export async function getLatestPendingAction<TPayload>(
+  type: string,
+  ttlMinutes: number,
+): Promise<PendingAction<TPayload> | null> {
+  await expireStalePendingActions(type, ttlMinutes);
+  const sql = getSql();
+  const rows = await sql`
+    SELECT id, type, payload, status, created_at
+    FROM pending_actions
+    WHERE type = ${type}
+      AND status = 'pending'
+      AND created_at >= NOW() - (${ttlMinutes} * INTERVAL '1 minute')
+    ORDER BY id DESC
+    LIMIT 1
+  `;
+  if (rows.length === 0) {
+    return null;
+  }
+  return mapPendingActionRow<TPayload>(rows[0]);
+}
+
+/**
+ * Loads a specific pending action by ID if still pending and within ttlMinutes.
+ */
+export async function getPendingActionById<TPayload>(
+  id: number,
+  type: string,
+  ttlMinutes: number,
+): Promise<PendingAction<TPayload> | null> {
+  await expireStalePendingActions(type, ttlMinutes);
+  const sql = getSql();
+  const rows = await sql`
+    SELECT id, type, payload, status, created_at
+    FROM pending_actions
+    WHERE id = ${id}
+      AND type = ${type}
+      AND status = 'pending'
+      AND created_at >= NOW() - (${ttlMinutes} * INTERVAL '1 minute')
+    LIMIT 1
+  `;
+  if (rows.length === 0) {
+    return null;
+  }
+  return mapPendingActionRow<TPayload>(rows[0]);
+}
+
+/**
+ * Atomically claims a pending action (setting status to 'sending') only if still pending and not expired.
+ */
+export async function claimPendingAction(
+  id: number,
+  type: string,
+  ttlMinutes: number,
+): Promise<boolean> {
+  const sql = getSql();
+  const rows = await sql`
+    UPDATE pending_actions
+    SET status = 'sending'
+    WHERE id = ${id}
+      AND type = ${type}
+      AND status = 'pending'
+      AND created_at >= NOW() - (${ttlMinutes} * INTERVAL '1 minute')
+    RETURNING id
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * Updates the status of a pending_actions row.
+ */
+export async function updatePendingActionStatus(
+  id: number,
+  status: PendingActionStatus,
+): Promise<void> {
+  const sql = getSql();
+  await sql`
+    UPDATE pending_actions
+    SET status = ${status}
+    WHERE id = ${id}
+  `;
+}
+
+/**
+ * Cancels a pending action by ID if currently pending, returning true when updated.
+ */
+export async function cancelPendingAction(id: number): Promise<boolean> {
+  const sql = getSql();
+  const rows = await sql`
+    UPDATE pending_actions
+    SET status = 'cancelled'
+    WHERE id = ${id}
+      AND status = 'pending'
+    RETURNING id
+  `;
+  return rows.length > 0;
 }
 
 /**

@@ -1,23 +1,54 @@
 import type { Api } from "telegram";
-import { executeCommand, parseCommand } from "./commands";
 import {
+  executeCommand,
+  parseCommand,
+  type OwnerTextCommand,
+  type ParsedCommand,
+} from "./commands";
+import {
+  cancelPendingAction,
+  claimPendingAction,
   countLogsSince,
   countLogsToday,
   getCounterToday,
+  getLatestPendingAction,
+  getPendingActionById,
   incrementCounterToday,
   isKillSwitchOn,
   listMemory,
   log,
   markProcessed,
+  updatePendingActionStatus,
 } from "./db";
 import { getEnv, type EnvConfig } from "./env";
+import { sendEmail as gmailSendEmail, type GmailConfig } from "./gmail";
 import {
   generateReply,
   transcribeVoiceForCommand,
+  type AgentMode,
   type MediaAttachment,
 } from "./llm";
 import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
 import { webSearch, type SearchResult } from "./search";
+import { formatTelegramHtml } from "./telegram-format";
+import {
+  PENDING_EMAIL_TYPE,
+  type EmailToolGmailService,
+  type PendingEmailPayload,
+} from "./tools/email";
+
+export type EmailSender = (
+  to: string,
+  subject: string,
+  body: string,
+  options?: { replyToId?: string },
+  config?: GmailConfig,
+) => Promise<{ id: string; threadId?: string }>;
+
+export type HandleMessageOptions = {
+  gmailService?: EmailToolGmailService;
+  emailSender?: EmailSender;
+};
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
@@ -165,7 +196,11 @@ function extractTextFromReply(
 
 async function sendReplyChunks(message: Api.Message, chunks: string[]): Promise<void> {
   for (const chunk of chunks) {
-    await message.reply({ message: chunk });
+    await message.reply({
+      message: formatTelegramHtml(chunk),
+      parseMode: "html",
+      linkPreview: false,
+    });
   }
 }
 
@@ -224,6 +259,271 @@ async function isUnderGeminiDailyCap(
   return true;
 }
 
+function createGeminiCallGuard(params: {
+  chatId: string;
+  messageId: number;
+  config: EnvConfig;
+  hasContext: boolean;
+  useSearch: boolean;
+  media?: MediaAttachment;
+}): () => Promise<boolean> {
+  const { chatId, messageId, config, hasContext, useSearch, media } = params;
+  const mediaDetail = media
+    ? ` mediaKind=${media.kind} mimeType=${media.mimeType} bytes=${media.buffer.length}`
+    : "";
+
+  return async () => {
+    const geminiCallsToday = await countLogsToday("gemini_call");
+    if (geminiCallsToday >= config.MAX_GEMINI_CALLS_PER_DAY) {
+      await log(
+        "spend_cap",
+        `chat=${chatId} msg=${messageId} geminiCallsToday=${geminiCallsToday}`,
+      );
+      return false;
+    }
+
+    await log(
+      "gemini_call",
+      `chat=${chatId} msg=${messageId} model=${config.GEMINI_MODEL} hasContext=${hasContext} useSearch=${useSearch}${mediaDetail}`,
+    );
+    return true;
+  };
+}
+
+type EmailApprovalCommand = Extract<
+  ParsedCommand,
+  { name: "email_yes" } | { name: "email_no" } | { name: "email_edit" }
+>;
+
+function isEmailApprovalCommand(
+  command: ParsedCommand,
+): command is EmailApprovalCommand {
+  return (
+    command.name === "email_yes" ||
+    command.name === "email_no" ||
+    command.name === "email_edit"
+  );
+}
+
+async function handleEmailApprovalCommand(params: {
+  command: EmailApprovalCommand;
+  message: Api.Message;
+  chatId: string;
+  config: EnvConfig;
+  options?: HandleMessageOptions;
+}): Promise<void> {
+  const { command, message, chatId, config, options } = params;
+  const ttl = config.PENDING_TTL_MINUTES;
+
+  if (command.name === "email_yes") {
+    const sentToday = await getCounterToday("email");
+    if (sentToday >= config.MAX_EMAILS_PER_DAY) {
+      await log("email_limit", `chat=${chatId} msg=${message.id} sentToday=${sentToday}`);
+      await sendChunkedReply(
+        message,
+        chatId,
+        `Daily email limit reached (${config.MAX_EMAILS_PER_DAY}).`,
+        "email_limit",
+      );
+      return;
+    }
+
+    const draft = command.draftId
+      ? await getPendingActionById<PendingEmailPayload>(
+          command.draftId,
+          PENDING_EMAIL_TYPE,
+          ttl,
+        )
+      : await getLatestPendingAction<PendingEmailPayload>(PENDING_EMAIL_TYPE, ttl);
+
+    if (!draft) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        "No pending email draft found (it may have expired or already been handled).",
+        "email_no_pending",
+      );
+      return;
+    }
+
+    const claimed = await claimPendingAction(draft.id, PENDING_EMAIL_TYPE, ttl);
+    if (!claimed) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        `Draft email #${draft.id} was already handled or expired.`,
+        "email_claim_failed",
+      );
+      return;
+    }
+
+    const sender: EmailSender = options?.emailSender ?? gmailSendEmail;
+    try {
+      await sender(
+        draft.payload.to,
+        draft.payload.subject,
+        draft.payload.body,
+        { replyToId: draft.payload.replyToId },
+        config,
+      );
+    } catch (err) {
+      await updatePendingActionStatus(draft.id, "pending");
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await log(
+        "error",
+        `chat=${chatId} msg=${message.id} email_send draftId=${draft.id}: ${errMsg}`,
+      );
+      await sendChunkedReply(
+        message,
+        chatId,
+        `Failed to send email #${draft.id}: ${errMsg}`,
+        `email_send_error=${draft.id}`,
+      );
+      return;
+    }
+
+    await updatePendingActionStatus(draft.id, "sent");
+    await incrementCounterToday("email");
+    await log(
+      "email_sent",
+      `chat=${chatId} msg=${message.id} draftId=${draft.id} to=${draft.payload.to.slice(0, 80)} subject=${draft.payload.subject.slice(0, 80)}`,
+    );
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Email #${draft.id} sent to ${draft.payload.to} ("${draft.payload.subject}").`,
+      `email_sent=${draft.id}`,
+    );
+    return;
+  }
+
+  if (command.name === "email_no") {
+    const draft = command.draftId
+      ? await getPendingActionById<PendingEmailPayload>(
+          command.draftId,
+          PENDING_EMAIL_TYPE,
+          ttl,
+        )
+      : await getLatestPendingAction<PendingEmailPayload>(PENDING_EMAIL_TYPE, ttl);
+
+    if (!draft) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        "No pending email draft found to cancel.",
+        "email_no_pending",
+      );
+      return;
+    }
+
+    const cancelled = await cancelPendingAction(draft.id);
+    if (!cancelled) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        `Draft email #${draft.id} was already handled.`,
+        "email_cancel_noop",
+      );
+      return;
+    }
+
+    await log("email_cancelled", `chat=${chatId} msg=${message.id} draftId=${draft.id}`);
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Cancelled draft email #${draft.id}.`,
+      `email_cancelled=${draft.id}`,
+    );
+    return;
+  }
+
+  // command.name === "email_edit"
+  if (!command.instruction) {
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Usage: ${config.TRIGGER_WORD} edit <changes to make>`,
+      "email_edit_usage",
+    );
+    return;
+  }
+
+  const draft = await getLatestPendingAction<PendingEmailPayload>(PENDING_EMAIL_TYPE, ttl);
+  if (!draft) {
+    await sendChunkedReply(
+      message,
+      chatId,
+      "No pending email draft found to edit (it may have expired or been cancelled).",
+      "email_no_pending",
+    );
+    return;
+  }
+
+  const sentToday = await getCounterToday("email");
+  if (sentToday >= config.MAX_EMAILS_PER_DAY) {
+    await log("email_limit", `chat=${chatId} msg=${message.id} sentToday=${sentToday}`);
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Daily email limit reached (${config.MAX_EMAILS_PER_DAY}).`,
+      "email_limit",
+    );
+    return;
+  }
+
+  if (!(await isUnderGeminiDailyCap(message, chatId, config))) {
+    return;
+  }
+
+  const cancelled = await cancelPendingAction(draft.id);
+  if (!cancelled) {
+    await sendChunkedReply(
+      message,
+      chatId,
+      `Draft email #${draft.id} was already handled.`,
+      "email_edit_noop",
+    );
+    return;
+  }
+
+  await log(
+    "email_cancelled",
+    `chat=${chatId} msg=${message.id} draftId=${draft.id} reason=edit`,
+  );
+
+  const memories = await listMemory();
+  const existingDraftContext = [
+    `Previous pending email draft #${draft.id}:`,
+    `To: ${draft.payload.to}`,
+    `Subject: ${draft.payload.subject}`,
+    ...(draft.payload.replyToId ? [`Reply-To ID: ${draft.payload.replyToId}`] : []),
+    "Body:",
+    draft.payload.body,
+  ].join("\n");
+
+  const answer = await generateReply({
+    question: `Revise the pending email draft according to this instruction: ${command.instruction}. Keep To, Subject, and Reply-To ID unchanged unless requested, and do NOT add a signature unless asked. Call proposeEmail with the revised email.`,
+    contextText: existingDraftContext,
+    memories,
+    mode: "owner",
+    enableEmailTools: true,
+    forceProposeEmail: true,
+    gmailService: options?.gmailService,
+    chatId,
+    messageId: message.id,
+    beforeGeminiCall: createGeminiCallGuard({
+      chatId,
+      messageId: message.id,
+      config,
+      hasContext: true,
+      useSearch: false,
+    }),
+    config,
+  });
+
+  await sendChunkedReply(message, chatId, answer, `email_edit=${draft.id}`);
+}
+
 async function checkSearchAllowed(
   message: Api.Message,
   chatId: string,
@@ -265,9 +565,12 @@ async function runLlmAndReply(params: {
   contextText?: string;
   useSearch: boolean;
   media?: MediaAttachment;
+  mode: AgentMode;
   config: EnvConfig;
+  options?: HandleMessageOptions;
 }): Promise<void> {
-  const { message, chatId, question, contextText, useSearch, media, config } = params;
+  const { message, chatId, question, contextText, useSearch, media, mode, config, options } =
+    params;
 
   if (useSearch && !(await checkSearchAllowed(message, chatId, config))) {
     return;
@@ -323,13 +626,6 @@ async function runLlmAndReply(params: {
   }
 
   const memories = await listMemory();
-  const mediaDetail = media
-    ? ` mediaKind=${media.kind} mimeType=${media.mimeType} bytes=${media.buffer.length}`
-    : "";
-  await log(
-    "gemini_call",
-    `chat=${chatId} msg=${message.id} model=${config.GEMINI_MODEL} hasContext=${Boolean(contextText)} useSearch=${useSearch}${mediaDetail}`,
-  );
 
   let answer: string;
   try {
@@ -342,6 +638,19 @@ async function runLlmAndReply(params: {
       memories,
       searchResults,
       media,
+      mode,
+      enableEmailTools: mode === "owner" && !useSearch,
+      gmailService: options?.gmailService,
+      chatId,
+      messageId: message.id,
+      beforeGeminiCall: createGeminiCallGuard({
+        chatId,
+        messageId: message.id,
+        config,
+        hasContext: Boolean(contextText),
+        useSearch,
+        media,
+      }),
       config,
     });
   } catch (err) {
@@ -366,6 +675,7 @@ async function runLlmAndReply(params: {
 export async function handleMessage(
   message: Api.Message,
   config: EnvConfig = getEnv(),
+  options?: HandleMessageOptions,
 ): Promise<void> {
   // 1. Not its own message
   if (!message || !message.id || message.out) {
@@ -378,11 +688,12 @@ export async function handleMessage(
     return;
   }
 
-  // 3. Sender ID equals OWNER_ID
+  // 3. Sender ID equals OWNER_ID (owner mode only)
   const senderId = message.senderId?.toString();
   if (!senderId || senderId !== config.OWNER_ID) {
     return;
   }
+  const mode: AgentMode = "owner";
 
   // 4. Match trigger word or captionless voice command when enabled
   const rawText = (message.message ?? message.text ?? "").trim();
@@ -430,12 +741,22 @@ export async function handleMessage(
     return;
   }
 
-  // 7. Handle owner-only text commands before calling Gemini (zero LLM cost)
+  // 7. Handle owner-only commands and email approvals before calling Gemini (zero LLM cost when no LLM needed)
   if (command) {
-    const replyText = await executeCommand(command, config);
     if (!(await isUnderReplyRateLimit(chatId, message.id, config))) {
       return;
     }
+    if (isEmailApprovalCommand(command)) {
+      await handleEmailApprovalCommand({
+        command,
+        message,
+        chatId,
+        config,
+        options,
+      });
+      return;
+    }
+    const replyText = await executeCommand(command as OwnerTextCommand, config);
     await sendChunkedReply(message, chatId, replyText, `command=${command.name}`);
     return;
   }
@@ -506,7 +827,17 @@ export async function handleMessage(
 
       const voiceCommand = parseCommand(voiceTrigger.commandText);
       if (voiceCommand) {
-        const cmdReply = await executeCommand(voiceCommand, config);
+        if (isEmailApprovalCommand(voiceCommand)) {
+          await handleEmailApprovalCommand({
+            command: voiceCommand,
+            message,
+            chatId,
+            config,
+            options,
+          });
+          return;
+        }
+        const cmdReply = await executeCommand(voiceCommand as OwnerTextCommand, config);
         await sendChunkedReply(
           message,
           chatId,
@@ -522,7 +853,9 @@ export async function handleMessage(
         chatId,
         question: voiceSearch ?? voiceTrigger.commandText,
         useSearch: voiceSearch !== null,
+        mode,
         config,
+        options,
       });
       return;
     }
@@ -534,7 +867,9 @@ export async function handleMessage(
       contextText,
       useSearch: false,
       media: mediaAttachment,
+      mode,
       config,
+      options,
     });
     return;
   }
@@ -545,6 +880,8 @@ export async function handleMessage(
     question,
     contextText,
     useSearch,
+    mode,
     config,
+    options,
   });
 }
