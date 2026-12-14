@@ -11,6 +11,7 @@ import {
   countLogsSince,
   countLogsToday,
   getCounterToday,
+  getKV,
   getLatestPendingAction,
   getPendingActionById,
   incrementCounterToday,
@@ -38,6 +39,12 @@ import {
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "./telegram-format";
 import {
+  hasChannelPublishPhrase,
+  isSelfChannelSignaturePost,
+  SELF_CHANNEL_POST_KV_PREFIX,
+  type ChannelPostSender,
+} from "./tools/channel";
+import {
   PENDING_EMAIL_TYPE,
   type EmailToolGmailService,
   type PendingEmailPayload,
@@ -57,6 +64,7 @@ export type HandleMessageOptions = GuestHandlerOptions & {
   gmailService?: EmailToolGmailService;
   emailSender?: EmailSender;
   personalClient?: ReadOnlyPersonalClient | null;
+  postToChannel?: ChannelPostSender;
 };
 
 export type TriggerMatch = {
@@ -571,13 +579,24 @@ async function runLlmAndReply(params: {
   question: string;
   contextText?: string;
   useSearch: boolean;
+  allowChannelPublish?: boolean;
   media?: MediaAttachment;
   mode: AgentMode;
   config: EnvConfig;
   options?: HandleMessageOptions;
 }): Promise<void> {
-  const { message, chatId, question, contextText, useSearch, media, mode, config, options } =
-    params;
+  const {
+    message,
+    chatId,
+    question,
+    contextText,
+    useSearch,
+    allowChannelPublish,
+    media,
+    mode,
+    config,
+    options,
+  } = params;
 
   if (useSearch && !(await checkSearchAllowed(message, chatId, config))) {
     return;
@@ -648,8 +667,11 @@ async function runLlmAndReply(params: {
       mode,
       enableEmailTools: mode === "owner" && !useSearch,
       enableDmTools: mode === "owner" && !useSearch,
+      enableChannelTools: mode === "owner" && !useSearch && Boolean(allowChannelPublish),
       gmailService: options?.gmailService,
       personalClient: options?.personalClient,
+      postToChannel: options?.postToChannel,
+      telegramClient: (message as { client?: TelegramClient }).client,
       chatId,
       messageId: message.id,
       beforeGeminiCall: createGeminiCallGuard({
@@ -737,6 +759,25 @@ export async function handleMessage(
 
   // 4. Match trigger word or captionless voice command when enabled
   const rawText = (message.message ?? message.text ?? "").trim();
+
+  // Guard against Zek replying to its own auto-forwarded (~From Zek) channel posts in the discussion group
+  if (
+    isGroupChat &&
+    message.fwdFrom &&
+    config.OWNER_CHANNEL_IDS?.includes(senderId)
+  ) {
+    const fwdChannelPost = (message.fwdFrom as { channelPost?: number }).channelPost;
+    if (
+      fwdChannelPost !== undefined &&
+      (await getKV(`${SELF_CHANNEL_POST_KV_PREFIX}${senderId}:${fwdChannelPost}`))
+    ) {
+      return;
+    }
+    if (isSelfChannelSignaturePost(rawText, config.SIGNATURE)) {
+      return;
+    }
+  }
+
   const directMedia = detectMessageMedia(message);
   const isCaptionlessVoice = Boolean(directMedia?.isVoice && !rawText);
 
@@ -810,6 +851,7 @@ export async function handleMessage(
   const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
   if (
     !isGroupChat &&
+    !hasChannelPublishPhrase(rawText) &&
     (await tryHandleOwnerGuestRelay({
       message,
       chatId,
@@ -916,6 +958,7 @@ export async function handleMessage(
         chatId,
         question: voiceSearch ?? voiceTrigger.commandText,
         useSearch: voiceSearch !== null,
+        allowChannelPublish: hasChannelPublishPhrase(voiceTrigger.commandText),
         mode,
         config,
         options,
@@ -929,6 +972,7 @@ export async function handleMessage(
       question,
       contextText,
       useSearch: false,
+      allowChannelPublish: hasChannelPublishPhrase(rawText),
       media: mediaAttachment,
       mode,
       config,
@@ -943,6 +987,7 @@ export async function handleMessage(
     question,
     contextText,
     useSearch,
+    allowChannelPublish: hasChannelPublishPhrase(rawText),
     mode,
     config,
     options,
