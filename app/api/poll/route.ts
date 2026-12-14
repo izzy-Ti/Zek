@@ -1,0 +1,41 @@
+import { timingSafeEqual } from "node:crypto";
+import { after, connection, type NextRequest } from "next/server";
+import { getPollConfig } from "@/lib/env";
+import { runPollCycle } from "@/lib/poll";
+
+export const maxDuration = 300;
+
+function isAuthorized(provided: string | null, expected: string): boolean {
+  if (!provided) {
+    return false;
+  }
+  const providedBuf = Buffer.from(provided, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
+
+export async function GET(request: NextRequest) {
+  await connection();
+  const key = request.nextUrl.searchParams.get("key");
+  const config = getPollConfig();
+
+  if (!isAuthorized(key, config.CRON_SECRET)) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  after(async () => {
+    try {
+      await runPollCycle(config);
+    } catch (err) {
+      console.error("Poll cycle failed:", err);
+    }
+  });
+
+  return new Response("ok", {
+    status: 200,
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+}
