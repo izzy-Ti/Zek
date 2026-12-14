@@ -14,11 +14,18 @@ import {
   getPersonalClient,
   type ReadOnlyPersonalClient,
 } from "./telegram";
+import {
+  formatOwnerRelayText,
+  type ForwardToGuestParams,
+  type GuestForwardToOwnerParams,
+} from "./guest";
 import { formatTelegramHtml } from "./telegram-format";
 
 export type PollMessageContext = {
   personalClient: ReadOnlyPersonalClient | null;
   notifyOwner: (noteText: string) => Promise<void>;
+  forwardGuestToOwner: (params: GuestForwardToOwnerParams) => Promise<number[]>;
+  sendToGuest: (params: ForwardToGuestParams) => Promise<void>;
 };
 
 export type PollMessageHandler = (
@@ -55,6 +62,7 @@ export async function runPollCycle(
   let client: TelegramClient | undefined;
   let personalClient: ReadOnlyPersonalClient | null = null;
   let ownerNotifyPeer: EntityLike | undefined;
+  let dialogById = new Map<string, EntityLike>();
   let handlerAttached = false;
   const pendingHandlers = new Set<Promise<void>>();
   const eventBuilder = new NewMessage({});
@@ -70,11 +78,102 @@ export async function runPollCycle(
     });
   };
 
+  const forwardGuestToOwner = async (
+    params: GuestForwardToOwnerParams,
+  ): Promise<number[]> => {
+    if (!client || !ownerNotifyPeer) {
+      throw new Error("Owner chat target is not available.");
+    }
+    const ids: number[] = [];
+    const labelText = `From ${params.displayName} [${params.senderId}]:`;
+    const labelSent = await client.sendMessage(ownerNotifyPeer, {
+      message: formatTelegramHtml(labelText),
+      parseMode: "html",
+      linkPreview: false,
+    });
+    if (labelSent?.id) {
+      ids.push(labelSent.id);
+    }
+
+    try {
+      const fromPeer =
+        dialogById.get(params.chatId) ??
+        params.message.inputChat ??
+        params.chatId;
+      const forwarded = await client.forwardMessages(ownerNotifyPeer, {
+        messages: [params.message.id],
+        fromPeer,
+      });
+      for (const fwd of forwarded) {
+        if (fwd?.id) {
+          ids.push(fwd.id);
+        }
+      }
+    } catch {
+      const fallbackText = formatOwnerRelayText(
+        params.displayName,
+        params.senderId,
+        params.text,
+      );
+      const sent = await client.sendMessage(ownerNotifyPeer, {
+        message: formatTelegramHtml(fallbackText),
+        parseMode: "html",
+        linkPreview: false,
+      });
+      if (sent?.id) {
+        ids.push(sent.id);
+      }
+    }
+
+    return ids;
+  };
+
+  const sendToGuest = async (params: ForwardToGuestParams): Promise<void> => {
+    if (!client) {
+      throw new Error("Telegram client is not connected.");
+    }
+    const target = dialogById.get(params.guestId) ?? params.guestId;
+    if (
+      params.sourceMessage &&
+      (params.sourceMessage as { media?: unknown }).media &&
+      !params.text
+    ) {
+      const fromPeer =
+        dialogById.get(params.fromChatId ?? "") ??
+        params.fromChatId ??
+        params.sourceMessage.inputChat ??
+        "";
+      await client.forwardMessages(target, {
+        messages: [params.sourceMessage.id],
+        fromPeer,
+      });
+      return;
+    }
+
+    const outboundText =
+      params.text ??
+      (params.sourceMessage?.message ?? params.sourceMessage?.text ?? "").trim();
+    if (!outboundText) {
+      throw new Error("Cannot send an empty message to guest.");
+    }
+
+    await client.sendMessage(target, {
+      message: formatTelegramHtml(outboundText),
+      parseMode: "html",
+      linkPreview: false,
+    });
+  };
+
   const dispatchMessage = async (message: Api.Message) => {
     if (!onMessage) {
       return;
     }
-    await onMessage(message, { personalClient, notifyOwner });
+    await onMessage(message, {
+      personalClient,
+      notifyOwner,
+      forwardGuestToOwner,
+      sendToGuest,
+    });
   };
 
   const onNewMessage = (event: NewMessageEvent) => {
@@ -113,7 +212,7 @@ export async function runPollCycle(
 
     // Populate agent dialog entity cache for numeric chat IDs.
     const dialogs = await client.getDialogs({ limit: 100 });
-    const dialogById = new Map(
+    dialogById = new Map(
       dialogs
         .filter((dialog) => dialog.id !== undefined)
         .map((dialog) => [dialog.id!.toString(), dialog.inputEntity]),

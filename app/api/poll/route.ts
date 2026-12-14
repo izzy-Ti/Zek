@@ -33,6 +33,8 @@ export async function GET(request: NextRequest) {
         handleMessage(message, config, {
           personalClient: context?.personalClient,
           notifyOwner: context?.notifyOwner,
+          forwardGuestToOwner: context?.forwardGuestToOwner,
+          sendToGuest: context?.sendToGuest,
         }),
       );
     } catch (err) {

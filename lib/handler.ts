@@ -22,7 +22,7 @@ import {
 } from "./db";
 import { ALWAYS_BLOCKED_CHAT_ID, getEnv, type EnvConfig } from "./env";
 import { sendEmail as gmailSendEmail, type GmailConfig } from "./gmail";
-import { handleGuestMessage, type GuestHandlerOptions } from "./guest";
+import { handleGuestMessage, tryHandleOwnerGuestRelay, type GuestHandlerOptions } from "./guest";
 import {
   generateReply,
   transcribeVoiceForCommand,
@@ -735,8 +735,21 @@ export async function handleMessage(
     return;
   }
 
-  // 9. Extract reply context and any replied-to media (when reply text starts with trigger word)
+  // 9. Extract reply context and handle owner->guest forwarding relays (0 Gemini calls)
   const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
+  if (
+    await tryHandleOwnerGuestRelay({
+      message,
+      chatId,
+      commandText: trigger.commandText,
+      replyMsg,
+      config,
+      options,
+    })
+  ) {
+    return;
+  }
+
   const replyMedia =
     replyMsg && trigger.commandText !== null ? detectMessageMedia(replyMsg) : null;
   const contextText = replyMsg ? extractTextFromReply(message, replyMsg) : undefined;

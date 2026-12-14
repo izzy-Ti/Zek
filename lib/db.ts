@@ -70,6 +70,49 @@ export async function setKV(key: string, value: string): Promise<void> {
 }
 
 /**
+ * Atomically inserts a kv entry only if absent. Returns true if newly inserted.
+ */
+export async function setKVIfMissing(key: string, value: string): Promise<boolean> {
+  const sql = getSql();
+  const rows = await sql`
+    INSERT INTO kv (key, value, updated_at)
+    VALUES (${key}, ${value}, NOW())
+    ON CONFLICT (key) DO NOTHING
+    RETURNING key
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * Deletes a key from the kv table.
+ */
+export async function deleteKV(key: string): Promise<void> {
+  const sql = getSql();
+  await sql`DELETE FROM kv WHERE key = ${key}`;
+}
+
+/**
+ * Lists kv rows matching a key prefix, ordered by most recently updated first.
+ */
+export async function getKVByPrefix(
+  prefix: string,
+  limit = 100,
+): Promise<Array<{ key: string; value: string }>> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT key, value
+    FROM kv
+    WHERE key LIKE ${`${prefix}%`}
+    ORDER BY updated_at DESC
+    LIMIT ${limit}
+  `;
+  return rows.map((row) => ({
+    key: String(row.key),
+    value: String(row.value),
+  }));
+}
+
+/**
  * Atomically records a message as processed.
  * Returns true if newly recorded, false if already processed.
  */
