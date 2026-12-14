@@ -26,6 +26,7 @@ async function waitForOAuthCode(
 ): Promise<{ code: string; redirectUri: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
+    let authUrl = "";
 
     const server = createServer((req, res) => {
       if (!req.url) {
@@ -36,6 +37,16 @@ async function waitForOAuthCode(
       const addr = server.address() as AddressInfo | null;
       const host = addr ? `http://127.0.0.1:${addr.port}` : "http://127.0.0.1";
       const url = new URL(req.url, host);
+
+      if (url.pathname === "/start" && authUrl) {
+        res.writeHead(302, {
+          Location: authUrl,
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
+
       if (url.pathname !== "/oauth2callback") {
         res.writeHead(404).end("Not found");
         return;
@@ -98,23 +109,26 @@ async function waitForOAuthCode(
         redirectUri,
       );
 
-      const authUrl = oauth2Client.generateAuthUrl({
+      authUrl = oauth2Client.generateAuthUrl({
         access_type: "offline",
         prompt: "consent",
         scope: [...GMAIL_SCOPES],
         state: expectedState,
       });
 
+      const startUrl = `http://127.0.0.1:${addr.port}/start`;
+
       console.log("\n=== Gmail OAuth Setup ===");
       console.log(
         "Tip: Make sure your Google Cloud OAuth Consent Screen publishing status is set to 'In Production' (personal use) so refresh tokens do not expire after 7 days.\n",
       );
       console.log("Opening Google consent screen in your browser...");
-      console.log("If it does not open automatically, visit this URL:\n");
+      console.log(`If it does not open automatically, visit: ${startUrl}`);
+      console.log("\nOr copy the full Google URL directly:\n");
       console.log(authUrl);
       console.log("");
 
-      openBrowser(authUrl);
+      openBrowser(startUrl);
     });
   });
 }
