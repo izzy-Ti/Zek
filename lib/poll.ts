@@ -21,12 +21,17 @@ import {
   type GuestForwardToOwnerParams,
 } from "./guest";
 import { formatTelegramHtml } from "./telegram-format";
+import {
+  sendChannelPostViaClient,
+  type ChannelPostSender,
+} from "./tools/channel";
 
 export type PollMessageContext = {
   personalClient: ReadOnlyPersonalClient | null;
   notifyOwner: (noteText: string) => Promise<void>;
   forwardGuestToOwner: (params: GuestForwardToOwnerParams) => Promise<number[]>;
   sendToGuest: (params: ForwardToGuestParams) => Promise<void>;
+  postToChannel: ChannelPostSender;
 };
 
 export type PollMessageHandler = (
@@ -105,6 +110,14 @@ export async function runPollCycle(
     });
   };
 
+  const postToChannel: ChannelPostSender = async ({ channelId, text }) => {
+    if (!client) {
+      throw new Error("Telegram client is not connected.");
+    }
+    const target = dialogById.get(channelId) ?? channelId;
+    return sendChannelPostViaClient(client, channelId, target, text);
+  };
+
   const dispatchMessage = async (message: Api.Message) => {
     if (!onMessage) {
       return;
@@ -114,6 +127,7 @@ export async function runPollCycle(
       notifyOwner,
       forwardGuestToOwner,
       sendToGuest,
+      postToChannel,
     });
   };
 
@@ -158,13 +172,15 @@ export async function runPollCycle(
         .filter((dialog) => dialog.id !== undefined)
         .map((dialog) => [dialog.id!.toString(), dialog.inputEntity]),
     );
-    for (const chatId of config.ALLOWED_CHAT_IDS) {
+    const configuredChannels =
+      (config as { OWNER_CHANNEL_IDS?: readonly string[] }).OWNER_CHANNEL_IDS ?? [];
+    for (const chatId of [...config.ALLOWED_CHAT_IDS, ...configuredChannels]) {
       if (!dialogById.has(chatId)) {
         try {
           const entity = await client.getInputEntity(chatId);
           dialogById.set(chatId, entity);
         } catch {
-          // Will retry by raw chatId in catchup below if needed
+          // Will retry by raw chatId below if needed
         }
       }
     }

@@ -297,6 +297,7 @@ export const envSchema = z.object({
   ),
   GUEST_MAX_PER_HOUR: intWithDefault(5, 0),
   GUEST_MAX_PER_DAY: intWithDefault(100, 0),
+  MAX_CHANNEL_POSTS_PER_DAY: intWithDefault(20, 0),
 });
 
 export type EnvConfig = Readonly<
