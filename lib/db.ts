@@ -131,6 +131,44 @@ export async function deleteMemory(id: number): Promise<boolean> {
   return rows.length > 0;
 }
 
+export const KILL_SWITCH_KV_KEY = "kill_switch";
+
+/**
+ * Returns true when the persisted kill switch is enabled.
+ */
+export async function isKillSwitchOn(): Promise<boolean> {
+  const value = (await getKV(KILL_SWITCH_KV_KEY))?.trim().toLowerCase();
+  return value === "on" || value === "true" || value === "1";
+}
+
+/**
+ * Counts log entries of a given kind within the trailing N seconds.
+ */
+export async function countLogsSince(kind: string, seconds: number): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT COUNT(*)::int AS count
+    FROM logs
+    WHERE kind = ${kind}
+      AND time >= NOW() - (${seconds} * INTERVAL '1 second')
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Counts log entries of a given kind since UTC midnight today.
+ */
+export async function countLogsToday(kind: string): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT COUNT(*)::int AS count
+    FROM logs
+    WHERE kind = ${kind}
+      AND time >= (DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
 /**
  * Appends an event entry to the logs table.
  */
