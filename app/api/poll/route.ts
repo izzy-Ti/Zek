@@ -32,6 +32,7 @@ export async function GET(request: NextRequest) {
       await runPollCycle(config, (message, context) =>
         handleMessage(message, config, {
           personalClient: context?.personalClient,
+          notifyOwner: context?.notifyOwner,
         }),
       );
     } catch (err) {

@@ -1,17 +1,24 @@
 import { randomUUID } from "node:crypto";
 import type { Api, TelegramClient } from "telegram";
+import type { EntityLike } from "telegram/define";
 import { NewMessage, type NewMessageEvent } from "telegram/events";
 import { log } from "./db";
-import { getPollConfig, type PollConfig } from "./env";
+import {
+  ALWAYS_BLOCKED_CHAT_ID,
+  getPollConfig,
+  type PollConfig,
+} from "./env";
 import {
   closeTelegramClient,
   getAgentClient,
   getPersonalClient,
   type ReadOnlyPersonalClient,
 } from "./telegram";
+import { formatTelegramHtml } from "./telegram-format";
 
 export type PollMessageContext = {
   personalClient: ReadOnlyPersonalClient | null;
+  notifyOwner: (noteText: string) => Promise<void>;
 };
 
 export type PollMessageHandler = (
@@ -20,6 +27,8 @@ export type PollMessageHandler = (
 ) => Promise<void> | void;
 
 const CATCHUP_LIMIT_PER_CHAT = 20;
+const GUEST_CATCHUP_MAX_DIALOGS = 10;
+const GUEST_CATCHUP_MAX_AGE_SECONDS = 2 * 60 * 60;
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -45,15 +54,27 @@ export async function runPollCycle(
 
   let client: TelegramClient | undefined;
   let personalClient: ReadOnlyPersonalClient | null = null;
+  let ownerNotifyPeer: EntityLike | undefined;
   let handlerAttached = false;
   const pendingHandlers = new Set<Promise<void>>();
   const eventBuilder = new NewMessage({});
+
+  const notifyOwner = async (noteText: string): Promise<void> => {
+    if (!client || !ownerNotifyPeer) {
+      return;
+    }
+    await client.sendMessage(ownerNotifyPeer, {
+      message: formatTelegramHtml(noteText),
+      parseMode: "html",
+      linkPreview: false,
+    });
+  };
 
   const dispatchMessage = async (message: Api.Message) => {
     if (!onMessage) {
       return;
     }
-    await onMessage(message, { personalClient });
+    await onMessage(message, { personalClient, notifyOwner });
   };
 
   const onNewMessage = (event: NewMessageEvent) => {
@@ -98,8 +119,16 @@ export async function runPollCycle(
         .map((dialog) => [dialog.id!.toString(), dialog.inputEntity]),
     );
 
+    const configuredOwnerId =
+      (config as { OWNER_ID?: string }).OWNER_ID?.trim() ||
+      process.env.OWNER_ID?.trim() ||
+      config.ALLOWED_CHAT_IDS.find((id) => !id.startsWith("-"));
+    if (configuredOwnerId) {
+      ownerNotifyPeer = dialogById.get(configuredOwnerId) ?? configuredOwnerId;
+    }
+
     // Attach live listener before catch-up so boundary messages aren't missed;
-    // processed-table deduplication in Task 5 prevents double handling.
+    // processed-table deduplication prevents double handling.
     client.addEventHandler(onNewMessage, eventBuilder);
     handlerAttached = true;
 
@@ -118,6 +147,50 @@ export async function runPollCycle(
         await log(
           "error",
           `run=${runId} catchup chat=${chatId}: ${formatError(err)}`,
+        );
+      }
+    }
+
+    // Catch up recent unread non-owner private user DMs (e.g. guests messaging between runs)
+    const allowedSet = new Set(config.ALLOWED_CHAT_IDS);
+    const blockedSet = new Set([ALWAYS_BLOCKED_CHAT_ID, ...config.BLOCKED_CHAT_IDS]);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    let guestCatchups = 0;
+
+    for (const dialog of dialogs) {
+      if (guestCatchups >= GUEST_CATCHUP_MAX_DIALOGS) {
+        break;
+      }
+      const chatId = dialog.id?.toString();
+      if (
+        !chatId ||
+        !dialog.isUser ||
+        dialog.unreadCount <= 0 ||
+        allowedSet.has(chatId) ||
+        blockedSet.has(chatId) ||
+        (dialog.entity as { bot?: boolean } | undefined)?.bot
+      ) {
+        continue;
+      }
+
+      guestCatchups += 1;
+      try {
+        const recent = await client.getMessages(dialog.inputEntity ?? chatId, {
+          limit: Math.min(dialog.unreadCount + 2, 10),
+        });
+        for (const msg of [...recent].reverse()) {
+          if (
+            msg &&
+            typeof msg.date === "number" &&
+            nowSeconds - msg.date <= GUEST_CATCHUP_MAX_AGE_SECONDS
+          ) {
+            await dispatchMessage(msg);
+          }
+        }
+      } catch (err) {
+        await log(
+          "error",
+          `run=${runId} guest_catchup chat=${chatId}: ${formatError(err)}`,
         );
       }
     }

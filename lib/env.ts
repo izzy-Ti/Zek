@@ -187,14 +187,16 @@ const pollEnvSchema = z.object({
   ENABLE_PERSONAL: booleanWithDefault(true),
   TG_PERSONAL_SESSION: tgSessionSchema,
   ALLOWED_CHAT_IDS: optionalAllowedChatIdsSchema,
+  BLOCKED_CHAT_IDS: blockedChatIdsSchema,
   DATABASE_URL: databaseUrlSchema,
   CRON_SECRET: cronSecretSchema,
   RUN_SECONDS: runSecondsSchema,
 });
 
 export type PollConfig = Readonly<
-  Omit<z.infer<typeof pollEnvSchema>, "ALLOWED_CHAT_IDS"> & {
+  Omit<z.infer<typeof pollEnvSchema>, "ALLOWED_CHAT_IDS" | "BLOCKED_CHAT_IDS"> & {
     ALLOWED_CHAT_IDS: readonly string[];
+    BLOCKED_CHAT_IDS: readonly string[];
   }
 >;
 
@@ -214,6 +216,7 @@ export function getPollConfig(
   return Object.freeze({
     ...result.data,
     ALLOWED_CHAT_IDS: Object.freeze([...result.data.ALLOWED_CHAT_IDS]),
+    BLOCKED_CHAT_IDS: Object.freeze([...result.data.BLOCKED_CHAT_IDS]),
   });
 }
 
@@ -275,6 +278,19 @@ export const envSchema = z.object({
   TG_PERSONAL_SESSION: tgSessionSchema,
   BLOCKED_CHAT_IDS: blockedChatIdsSchema,
   MAX_READ_MESSAGES: positiveIntWithDefault(100, 500),
+  SIGNATURE: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().min(1).default("~From Zek"),
+  ),
+  GUEST_MODE: z.preprocess(
+    (value) => {
+      const cleaned = emptyToUndefined(value);
+      return typeof cleaned === "string" ? cleaned.toLowerCase() : cleaned;
+    },
+    z.enum(["always", "away", "off"]).default("always"),
+  ),
+  GUEST_MAX_PER_HOUR: intWithDefault(5, 0),
+  GUEST_MAX_PER_DAY: intWithDefault(100, 0),
 });
 
 export type EnvConfig = Readonly<

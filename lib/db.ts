@@ -147,6 +147,9 @@ export async function deleteMemory(id: number): Promise<boolean> {
 }
 
 export const KILL_SWITCH_KV_KEY = "kill_switch";
+export const GUEST_OVERRIDE_KV_KEY = "guest_override";
+export const AWAY_OVERRIDE_KV_KEY = "away_override";
+export const LAST_OWNER_ACTIVITY_KV_KEY = "last_owner_activity";
 
 /**
  * Returns true when the persisted kill switch is enabled.
@@ -168,6 +171,51 @@ export async function countLogsSince(kind: string, seconds: number): Promise<num
       AND time >= NOW() - (${seconds} * INTERVAL '1 second')
   `;
   return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Returns true if a log entry matching kind + detail prefix exists in the trailing N seconds.
+ */
+export async function hasLogSince(
+  kind: string,
+  detailPrefix: string,
+  seconds: number,
+): Promise<boolean> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT 1
+    FROM logs
+    WHERE kind = ${kind}
+      AND detail LIKE ${`${detailPrefix}%`}
+      AND time >= NOW() - (${seconds} * INTERVAL '1 second')
+    LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * Counts guest messages from a given user within the trailing 1 hour.
+ */
+export async function countGuestMessagesLastHour(userId: string): Promise<number> {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT COUNT(*)::int AS count
+    FROM guest_log
+    WHERE user_id = ${userId}
+      AND created_at >= NOW() - INTERVAL '1 hour'
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Records a guest interaction for hourly per-user rate limiting.
+ */
+export async function recordGuestMessage(userId: string): Promise<void> {
+  const sql = getSql();
+  await sql`
+    INSERT INTO guest_log (user_id)
+    VALUES (${userId})
+  `;
 }
 
 /**

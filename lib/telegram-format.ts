@@ -1,3 +1,8 @@
+import type { Api } from "telegram";
+import { log } from "./db";
+
+export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -46,4 +51,76 @@ export function formatTelegramHtml(input: string): string {
   return html.replace(/\u0000TGSPAN(\d+)\u0000/g, (_match, idx: string) => {
     return spans[Number(idx)] ?? "";
   });
+}
+
+/**
+ * Splits a reply into chunks within Telegram's 4096-character limit,
+ * preferring newline or space boundaries when available.
+ */
+export function splitTelegramMessage(
+  text: string,
+  maxLength: number = TELEGRAM_MAX_MESSAGE_LENGTH,
+): string[] {
+  const normalized = text.trim();
+  if (!normalized) {
+    return [];
+  }
+  if (normalized.length <= maxLength) {
+    return [normalized];
+  }
+
+  const chunks: string[] = [];
+  let remaining = normalized;
+  const minSplitPoint = Math.floor(maxLength / 2);
+
+  while (remaining.length > maxLength) {
+    const window = remaining.slice(0, maxLength);
+    let splitAt = window.lastIndexOf("\n");
+    if (splitAt < minSplitPoint) {
+      splitAt = window.lastIndexOf(" ");
+    }
+    if (splitAt < minSplitPoint) {
+      splitAt = maxLength;
+    }
+
+    const chunk = remaining.slice(0, splitAt).trimEnd();
+    if (chunk) {
+      chunks.push(chunk);
+    }
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+
+  if (remaining) {
+    chunks.push(remaining);
+  }
+
+  return chunks;
+}
+
+/**
+ * Formats, chunks, sends a Telegram reply without webpage previews, and records a "reply" log.
+ */
+export async function sendChunkedTelegramReply(
+  message: Api.Message,
+  chatId: string,
+  text: string,
+  logDetailSuffix: string,
+): Promise<void> {
+  const chunks = splitTelegramMessage(text);
+  if (chunks.length === 0) {
+    return;
+  }
+
+  for (const chunk of chunks) {
+    await message.reply({
+      message: formatTelegramHtml(chunk),
+      parseMode: "html",
+      linkPreview: false,
+    });
+  }
+
+  await log(
+    "reply",
+    `chat=${chatId} msg=${message.id} chunks=${chunks.length} ${logDetailSuffix}`,
+  );
 }

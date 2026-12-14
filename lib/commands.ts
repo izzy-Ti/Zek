@@ -3,12 +3,14 @@ import {
   countLogsToday,
   deleteMemory,
   getCounterToday,
+  GUEST_OVERRIDE_KV_KEY,
   isKillSwitchOn,
   KILL_SWITCH_KV_KEY,
   listMemory,
   setKV,
 } from "./db";
 import type { EnvConfig } from "./env";
+import { isGuestModeActive } from "./guest";
 
 export type ParsedCommand =
   | { name: "stop" }
@@ -17,6 +19,8 @@ export type ParsedCommand =
   | { name: "memories" }
   | { name: "remember"; text: string }
   | { name: "forget"; idText: string }
+  | { name: "guest_on" }
+  | { name: "guest_off" }
   | { name: "email_yes"; draftId?: number }
   | { name: "email_no"; draftId?: number }
   | { name: "email_edit"; instruction: string };
@@ -52,6 +56,13 @@ export function parseCommand(prompt: string): ParsedCommand | null {
   const forgetMatch = trimmed.match(/^forget(?:\s+([\s\S]*))?$/i);
   if (forgetMatch) {
     return { name: "forget", idText: (forgetMatch[1] ?? "").trim() };
+  }
+
+  if (/^guest\s+on$/i.test(trimmed)) {
+    return { name: "guest_on" };
+  }
+  if (/^guest\s+off$/i.test(trimmed)) {
+    return { name: "guest_off" };
   }
 
   const yesMatch = trimmed.match(/^yes(?:\s+#?([1-9]\d*))?$/i);
@@ -98,6 +109,8 @@ export async function executeCommand(
     | "ENABLE_SEARCH"
     | "MAX_SEARCHES_PER_DAY"
     | "MAX_EMAILS_PER_DAY"
+    | "GUEST_MODE"
+    | "GUEST_MAX_PER_DAY"
   >,
 ): Promise<string> {
   switch (command.name) {
@@ -109,21 +122,39 @@ export async function executeCommand(
       await setKV(KILL_SWITCH_KV_KEY, "off");
       return "Zek is now ON.";
     }
+    case "guest_on": {
+      await setKV(GUEST_OVERRIDE_KV_KEY, "on");
+      return "Guest replies are now ON.";
+    }
+    case "guest_off": {
+      await setKV(GUEST_OVERRIDE_KV_KEY, "off");
+      return "Guest replies are now OFF.";
+    }
     case "status": {
-      const [stopped, repliesToday, geminiCallsToday, searchesToday, emailsToday] =
-        await Promise.all([
-          isKillSwitchOn(),
-          countLogsToday("reply"),
-          countLogsToday("gemini_call"),
-          getCounterToday("search"),
-          getCounterToday("email"),
-        ]);
+      const [
+        stopped,
+        repliesToday,
+        geminiCallsToday,
+        searchesToday,
+        emailsToday,
+        guestsToday,
+        guestActive,
+      ] = await Promise.all([
+        isKillSwitchOn(),
+        countLogsToday("reply"),
+        countLogsToday("gemini_call"),
+        getCounterToday("search"),
+        getCounterToday("email"),
+        getCounterToday("guest"),
+        isGuestModeActive(config),
+      ]);
       return [
         `Status: ${stopped ? "OFF" : "ON"}`,
         `Replies today: ${repliesToday}`,
         `Gemini calls today: ${geminiCallsToday} / ${config.MAX_GEMINI_CALLS_PER_DAY}`,
         `Searches today: ${searchesToday} / ${config.MAX_SEARCHES_PER_DAY}${config.ENABLE_SEARCH ? "" : " (disabled)"}`,
         `Emails today: ${emailsToday} / ${config.MAX_EMAILS_PER_DAY}`,
+        `Guest replies today: ${guestsToday} / ${config.GUEST_MAX_PER_DAY} (${guestActive ? "ON" : "OFF"})`,
       ].join("\n");
     }
     case "remember": {
