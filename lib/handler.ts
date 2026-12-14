@@ -1,4 +1,4 @@
-import type { Api } from "telegram";
+import type { Api, TelegramClient } from "telegram";
 import {
   executeCommand,
   parseCommand,
@@ -133,7 +133,7 @@ export function extractTriggeredPrompt(
 async function getReplyMessageSafe(
   message: Api.Message,
 ): Promise<Api.Message | undefined> {
-  if (!message.isReply) {
+  if (!message.isReply && !message.replyTo) {
     return undefined;
   }
   try {
@@ -143,18 +143,75 @@ async function getReplyMessageSafe(
   }
 }
 
-function extractTextFromReply(
+async function getThreadRootMessageSafe(
   message: Api.Message,
   replyMsg: Api.Message | undefined,
-): string | undefined {
-  const replyText = (replyMsg?.message ?? replyMsg?.text ?? "").trim();
-  if (replyText) {
-    return replyText;
+): Promise<Api.Message | undefined> {
+  const replyHeader = message.replyTo as
+    | { replyToTopId?: number; replyToMsgId?: number }
+    | undefined;
+  const topId = replyHeader?.replyToTopId;
+  const replyId = replyMsg?.id ?? replyHeader?.replyToMsgId;
+  if (!topId || !replyId || topId === replyId) {
+    return undefined;
   }
 
+  const customGetter = (
+    message as { getThreadRootMessage?: () => Promise<Api.Message | undefined> }
+  ).getThreadRootMessage;
+  if (typeof customGetter === "function") {
+    try {
+      return await customGetter.call(message);
+    } catch {
+      return undefined;
+    }
+  }
+
+  const client = (message as { client?: TelegramClient }).client;
+  if (!client || typeof client.getMessages !== "function") {
+    return undefined;
+  }
+
+  try {
+    const chatTarget =
+      typeof message.getInputChat === "function"
+        ? await message.getInputChat()
+        : (message.inputChat ?? message.chatId);
+    if (!chatTarget) {
+      return undefined;
+    }
+    const fetched = await client.getMessages(chatTarget, { ids: topId });
+    return fetched?.[0];
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractTextFromReply(
+  message: Api.Message,
+  replyMsg: Api.Message | undefined,
+  threadRootMsg?: Api.Message,
+): string | undefined {
+  const directBody = (replyMsg?.message ?? replyMsg?.text ?? "").trim();
   const replyHeader = message.replyTo as { quoteText?: string } | undefined;
-  const quoteText = replyHeader?.quoteText?.trim();
-  return quoteText || undefined;
+  const directText = directBody || replyHeader?.quoteText?.trim() || "";
+  const rootText = (threadRootMsg?.message ?? threadRootMsg?.text ?? "").trim();
+
+  if (rootText && directText && rootText !== directText) {
+    return `Channel post / thread root:\n${rootText}\n\nReplied message:\n${directText}`;
+  }
+
+  return directText || rootText || undefined;
+}
+
+/**
+ * Returns true when a message belongs to a group, supergroup, or channel (not a 1-on-1 DM).
+ */
+export function isGroupOrChannelChat(
+  message: Pick<Api.Message, "isGroup" | "isChannel">,
+  chatId: string,
+): boolean {
+  return Boolean(message.isGroup || message.isChannel || chatId.startsWith("-"));
 }
 
 async function isUnderReplyRateLimit(
@@ -639,9 +696,7 @@ export async function handleMessage(
   if (senderId !== config.OWNER_ID) {
     const isPrivateDm =
       message.isPrivate === true &&
-      !message.isGroup &&
-      !message.isChannel &&
-      !chatId.startsWith("-") &&
+      !isGroupOrChannelChat(message, chatId) &&
       chatId === senderId;
 
     if (!isPrivateDm) {
@@ -735,24 +790,35 @@ export async function handleMessage(
     return;
   }
 
-  // 9. Extract reply context and handle owner->guest forwarding relays (0 Gemini calls)
+  // 9. Extract reply/thread context and handle owner->guest forwarding relays in private chat only (0 Gemini calls)
   const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
+  const isGroupChat = isGroupOrChannelChat(message, chatId);
   if (
-    await tryHandleOwnerGuestRelay({
+    !isGroupChat &&
+    (await tryHandleOwnerGuestRelay({
       message,
       chatId,
       commandText: trigger.commandText,
       replyMsg,
       config,
       options,
-    })
+    }))
   ) {
     return;
   }
 
+  const threadRootMsg = !directMedia
+    ? await getThreadRootMessageSafe(message, replyMsg)
+    : undefined;
   const replyMedia =
-    replyMsg && trigger.commandText !== null ? detectMessageMedia(replyMsg) : null;
-  const contextText = replyMsg ? extractTextFromReply(message, replyMsg) : undefined;
+    trigger.commandText !== null
+      ? (replyMsg ? detectMessageMedia(replyMsg) : null) ??
+        (threadRootMsg ? detectMessageMedia(threadRootMsg) : null)
+      : null;
+  const contextText =
+    replyMsg || threadRootMsg
+      ? extractTextFromReply(message, replyMsg, threadRootMsg)
+      : undefined;
   const activeMedia = directMedia ?? replyMedia;
 
   if (activeMedia) {

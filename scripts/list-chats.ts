@@ -56,6 +56,7 @@ async function main() {
     console.log("\nUse these IDs in .env:");
     console.log("  OWNER_ID=<your personal user ID from above>");
     console.log("  ALLOWED_CHAT_IDS=<comma-separated chat IDs from above>");
+    console.log("  (For channel comments, use the linked [group  ] -100... ID, not [channel])");
   } finally {
     await closeTelegramClient(client);
   }
