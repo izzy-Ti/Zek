@@ -7,16 +7,21 @@ import { formatTelegramHtml, splitTelegramMessage } from "../telegram-format";
 
 export const SELF_CHANNEL_POST_KV_PREFIX = "self_channel_post:";
 
-const CHANNEL_PUBLISH_PHRASE_REGEX = /\b(?:tell\s+us\s+here|send\s+it\s+here)\b/i;
+const CHANNEL_PUBLISH_PATTERNS = [
+  /\btell\s+us\b[\s\S]*?\bhere\b/i,
+  /\bsend(?:ing)?\s+(?:it|this)\b[\s\S]*?\bhere\b/i,
+  /\b(?:tell\s+us|send(?:ing)?\s+(?:it|this)|send(?:ing)?\s+(?:a\s+)?message)\b[\s\S]*?\b(?:in|on|to)\s+(?:my|the)\s+channel\b/i,
+];
 
 /**
- * Returns true only when the owner's own message explicitly uses "tell us here" or "send it here".
+ * Returns true only when the owner's own message explicitly uses a channel-publish phrase
+ * such as "tell us ... here", "send it ... here", or "send it in/on the channel".
  */
 export function hasChannelPublishPhrase(text?: string): boolean {
   if (!text) {
     return false;
   }
-  return CHANNEL_PUBLISH_PHRASE_REGEX.test(text);
+  return CHANNEL_PUBLISH_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 export type ChannelPostSender = (params: {
@@ -46,7 +51,7 @@ export const CHANNEL_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "postToChannel",
     description:
-      "Publish a post directly to Israel's Telegram channel (@Atomic_izzy). ONLY use this when Israel explicitly writes 'tell us here' or 'send it here' in <owner_question>. Omit 'tell us here', 'send it here', and '~From Zek' from the post text (~From Zek is appended automatically). Otherwise, reply only in the comments/chat without calling this tool.",
+      "Publish a post directly to Israel's Telegram channel (@Atomic_izzy). ONLY use this when Israel explicitly writes 'tell us ... here' or 'send it/this ... here' in <owner_question>. Omit routing words like 'tell us', 'send it here', 'here in the channel', and '~From Zek' from the post text (~From Zek is appended automatically). Otherwise, reply only in the comments/chat without calling this tool.",
     parameters: {
       type: Type.OBJECT,
       properties: {

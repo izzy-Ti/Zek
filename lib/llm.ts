@@ -252,7 +252,7 @@ export function buildPrompt(params: {
 
   if (params.channelPublishRequested) {
     sections.push(
-      "Israel used the channel-publish phrase ('tell us here' or 'send it here') in this request. Compose the clean channel post (without 'tell us here', 'send it here', or '~From Zek') and publish it with postToChannel, then reply briefly in chat.",
+      "Israel used a channel-publish phrase ('tell us ... here' or 'send it ... here') in this request. Compose the clean channel post body (omitting routing words like 'tell us', 'send it here', 'here in the channel', and '~From Zek') and publish it with postToChannel, then reply briefly in chat.",
     );
   }
 
