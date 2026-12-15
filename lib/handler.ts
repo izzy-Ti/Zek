@@ -28,6 +28,7 @@ import {
   generateReply,
   transcribeVoiceForCommand,
   type AgentMode,
+  type ChatHistoryTurn,
   type MediaAttachment,
 } from "./llm";
 import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
@@ -65,6 +66,7 @@ export type HandleMessageOptions = GuestHandlerOptions & {
   emailSender?: EmailSender;
   personalClient?: ReadOnlyPersonalClient | null;
   postToChannel?: ChannelPostSender;
+  recentMessages?: readonly Api.Message[];
 };
 
 export type TriggerMatch = {
@@ -573,11 +575,109 @@ async function checkSearchAllowed(
   return true;
 }
 
+const RECENT_CHAT_FETCH_LIMIT = 18;
+const RECENT_CHAT_MAX_TURNS = 12;
+const RECENT_CHAT_TURN_MAX_CHARS = 600;
+const RECENT_CHAT_TOTAL_MAX_CHARS = 3500;
+
+async function fetchRecentChatHistory(params: {
+  message: Api.Message;
+  chatId: string;
+  isGroupChat: boolean;
+  excludeIds?: ReadonlySet<number>;
+  config: EnvConfig;
+  options?: HandleMessageOptions;
+}): Promise<ChatHistoryTurn[]> {
+  const { message, chatId, isGroupChat, excludeIds, config, options } = params;
+  if (!Number.isFinite(message.id) || message.id <= 1) {
+    return [];
+  }
+
+  let rawMessages: readonly Api.Message[] = [];
+  if (options?.recentMessages) {
+    rawMessages = options.recentMessages;
+  } else {
+    const client = (message as { client?: TelegramClient }).client;
+    if (!client || typeof client.getMessages !== "function") {
+      return [];
+    }
+    try {
+      const chatTarget =
+        typeof message.getInputChat === "function"
+          ? await message.getInputChat()
+          : (message.inputChat ?? message.chatId ?? chatId);
+      if (!chatTarget) {
+        return [];
+      }
+      rawMessages = await client.getMessages(chatTarget, {
+        limit: RECENT_CHAT_FETCH_LIMIT,
+        offsetId: message.id,
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  const candidates: Array<{ id: number; role: ChatHistoryTurn["role"]; text: string }> = [];
+  for (const item of rawMessages) {
+    if (!item || typeof item.id !== "number" || item.id >= message.id) {
+      continue;
+    }
+    if (excludeIds?.has(item.id)) {
+      continue;
+    }
+
+    const isOut = Boolean(item.out);
+    const itemSenderId = item.senderId?.toString() ?? "";
+    let role: ChatHistoryTurn["role"] | null = null;
+    if (isOut) {
+      role = "zek";
+    } else if (isGroupChat) {
+      if (itemSenderId && isAuthorizedOwnerSender(itemSenderId, true, config)) {
+        role = "owner";
+      }
+    } else if (!itemSenderId || itemSenderId === config.OWNER_ID) {
+      role = "owner";
+    }
+
+    if (!role) {
+      continue;
+    }
+
+    const rawBody = (item.message ?? item.text ?? "").trim();
+    const hasAttachment = Boolean((item as { media?: unknown }).media);
+    const body = rawBody || (hasAttachment ? "[media attachment]" : "");
+    if (!body) {
+      continue;
+    }
+
+    const clipped =
+      body.length <= RECENT_CHAT_TURN_MAX_CHARS
+        ? body
+        : `${body.slice(0, RECENT_CHAT_TURN_MAX_CHARS - 3).trimEnd()}...`;
+    candidates.push({ id: item.id, role, text: clipped });
+  }
+
+  candidates.sort((a, b) => b.id - a.id);
+  const selectedNewestFirst: ChatHistoryTurn[] = [];
+  let totalChars = 0;
+  for (const turn of candidates.slice(0, RECENT_CHAT_MAX_TURNS)) {
+    if (totalChars + turn.text.length > RECENT_CHAT_TOTAL_MAX_CHARS) {
+      break;
+    }
+    selectedNewestFirst.push({ role: turn.role, text: turn.text });
+    totalChars += turn.text.length;
+  }
+
+  return selectedNewestFirst.reverse();
+}
+
 async function runLlmAndReply(params: {
   message: Api.Message;
   chatId: string;
   question: string;
   contextText?: string;
+  historyExcludeIds?: ReadonlySet<number>;
   useSearch: boolean;
   allowChannelPublish?: boolean;
   media?: MediaAttachment;
@@ -590,6 +690,7 @@ async function runLlmAndReply(params: {
     chatId,
     question,
     contextText,
+    historyExcludeIds,
     useSearch,
     allowChannelPublish,
     media,
@@ -651,7 +752,20 @@ async function runLlmAndReply(params: {
     );
   }
 
-  const memories = await listMemory();
+  const isGroupChat = isGroupOrChannelChat(message, chatId);
+  const [memories, chatHistory] = await Promise.all([
+    listMemory(),
+    mode === "owner"
+      ? fetchRecentChatHistory({
+          message,
+          chatId,
+          isGroupChat,
+          excludeIds: historyExcludeIds,
+          config,
+          options,
+        })
+      : Promise.resolve([]),
+  ]);
 
   let answer: string;
   try {
@@ -661,6 +775,7 @@ async function runLlmAndReply(params: {
           ? "Summarize the search results relevant to the quoted context."
           : question,
       contextText,
+      chatHistory,
       memories,
       searchResults,
       media,
@@ -878,6 +993,14 @@ export async function handleMessage(
       : undefined;
   const activeMedia = directMedia ?? replyMedia;
 
+  const historyExcludeIds = new Set<number>();
+  if (typeof replyMsg?.id === "number") {
+    historyExcludeIds.add(replyMsg.id);
+  }
+  if (typeof threadRootMsg?.id === "number") {
+    historyExcludeIds.add(threadRootMsg.id);
+  }
+
   if (activeMedia) {
     if (!config.ENABLE_MEDIA) {
       await log("media_disabled", `chat=${chatId} msg=${message.id}`);
@@ -971,6 +1094,7 @@ export async function handleMessage(
       chatId,
       question,
       contextText,
+      historyExcludeIds,
       useSearch: false,
       allowChannelPublish: hasChannelPublishPhrase(rawText),
       media: mediaAttachment,
@@ -986,6 +1110,7 @@ export async function handleMessage(
     chatId,
     question,
     contextText,
+    historyExcludeIds,
     useSearch,
     allowChannelPublish: hasChannelPublishPhrase(rawText),
     mode,
