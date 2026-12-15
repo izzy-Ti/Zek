@@ -36,6 +36,7 @@ export async function GET(request: NextRequest) {
           forwardGuestToOwner: context?.forwardGuestToOwner,
           sendToGuest: context?.sendToGuest,
           postToChannel: context?.postToChannel,
+          ringOwner: context?.ringOwner,
         }),
       );
     } catch (err) {

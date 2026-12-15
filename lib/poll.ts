@@ -25,6 +25,7 @@ import {
   sendChannelPostViaClient,
   type ChannelPostSender,
 } from "./tools/channel";
+import { ringUserViaTelegramClient } from "./urgent-call";
 
 export type PollMessageContext = {
   personalClient: ReadOnlyPersonalClient | null;
@@ -32,6 +33,7 @@ export type PollMessageContext = {
   forwardGuestToOwner: (params: GuestForwardToOwnerParams) => Promise<number[]>;
   sendToGuest: (params: ForwardToGuestParams) => Promise<void>;
   postToChannel: ChannelPostSender;
+  ringOwner: () => Promise<void>;
 };
 
 export type PollMessageHandler = (
@@ -118,6 +120,15 @@ export async function runPollCycle(
     return sendChannelPostViaClient(client, channelId, target, text);
   };
 
+  const ringOwner = async (): Promise<void> => {
+    if (!client || !ownerNotifyPeer) {
+      throw new Error("Owner target is not available to ring.");
+    }
+    const seconds =
+      (config as { URGENT_CALL_RING_SECONDS?: number }).URGENT_CALL_RING_SECONDS ?? 8;
+    await ringUserViaTelegramClient(client, ownerNotifyPeer, seconds);
+  };
+
   const dispatchMessage = async (message: Api.Message) => {
     if (!onMessage) {
       return;
@@ -128,6 +139,7 @@ export async function runPollCycle(
       forwardGuestToOwner,
       sendToGuest,
       postToChannel,
+      ringOwner,
     });
   };
 

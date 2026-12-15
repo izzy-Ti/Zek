@@ -298,6 +298,17 @@ export const envSchema = z.object({
   GUEST_MAX_PER_HOUR: intWithDefault(5, 0),
   GUEST_MAX_PER_DAY: intWithDefault(100, 0),
   MAX_CHANNEL_POSTS_PER_DAY: intWithDefault(20, 0),
+  ENABLE_URGENT_CALL: booleanWithDefault(true),
+  URGENT_CALL_RING_SECONDS: positiveIntWithDefault(8, 20),
+  URGENT_CALL_COOLDOWN_SECONDS: intWithDefault(60, 0),
+  URGENT_WEBHOOK_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().url("URGENT_WEBHOOK_URL must be a valid URL").optional(),
+  ),
+  TWILIO_ACCOUNT_SID: optionalString(),
+  TWILIO_AUTH_TOKEN: optionalString(),
+  TWILIO_FROM_NUMBER: optionalString(),
+  OWNER_PHONE_NUMBER: optionalString(),
 });
 
 export type EnvConfig = Readonly<
