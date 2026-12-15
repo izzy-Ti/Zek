@@ -16,7 +16,7 @@ function escapeHtmlAttr(text: string): string {
 
 /**
  * Converts a subset of Markdown (code blocks, inline code, [label](https://url),
- * **bold**, and * / - list bullets) into safe Telegram HTML while escaping raw HTML.
+ * ***bold*** / **bold** / *bold*, and * / - list bullets) into safe Telegram HTML while escaping raw HTML.
  */
 export function formatTelegramHtml(input: string): string {
   const sanitized = input.replace(/\u0000/g, "");
@@ -46,11 +46,24 @@ export function formatTelegramHtml(input: string): string {
   let html = escapeHtml(intermediate);
 
   html = html.replace(/^([ \t]*)[-*][ \t]+/gm, "$1• ");
-  html = html.replace(/\*\*([^*\n]+?)\*\*/g, "<b>$1</b>");
+  html = html.replace(/\*\*\*([^*\n]+?)\*\*\*/g, (_match, inner: string) =>
+    reserve(`<b>${inner}</b>`),
+  );
+  html = html.replace(/\*\*([^*\n]+?)\*\*/g, (_match, inner: string) =>
+    reserve(`<b>${inner}</b>`),
+  );
+  html = html.replace(
+    /(^|[\s([{"'“‘>:—–-])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=$|[\s.,;:!?)\]}"'”’<—–-]|።|፣)/gm,
+    "$1<b>$2</b>",
+  );
 
-  return html.replace(/\u0000TGSPAN(\d+)\u0000/g, (_match, idx: string) => {
-    return spans[Number(idx)] ?? "";
-  });
+  while (/\u0000TGSPAN\d+\u0000/.test(html)) {
+    html = html.replace(
+      /\u0000TGSPAN(\d+)\u0000/g,
+      (_match, idx: string) => spans[Number(idx)] ?? "",
+    );
+  }
+  return html;
 }
 
 /**
