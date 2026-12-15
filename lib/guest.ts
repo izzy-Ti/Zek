@@ -212,6 +212,20 @@ export function buildGuestSkipMessage(signature: string): string {
   return `That doesn't look urgent, so I skipped forwarding it — please reach out to Israel directly at @israelashenafi\n\n${sig}`;
 }
 
+/**
+ * Scripted reply when a guest who already sent an urgent message greets or sends casual follow-ups.
+ */
+export function buildGuestConfirmedReplyMessage(
+  signature: string,
+  skippedNonUrgent = false,
+): string {
+  const sig = signature.trim() || "~From Zek";
+  if (skippedNonUrgent) {
+    return `I already passed your urgent message to Israel, and skipped forwarding that since it doesn't seem urgent — please talk to him directly at @israelashenafi\n\n${sig}`;
+  }
+  return `I've already passed your urgent message to Israel. If you have another urgent update, write it here — otherwise please talk to him directly at @israelashenafi\n\n${sig}`;
+}
+
 const GUEST_SCANNER_SYSTEM_INSTRUCTION = `
 You are a strict urgency triage classifier for Israel's Telegram assistant, Zek.
 Your ONLY job is to decide whether a stranger's DM message is genuinely urgent / client-business worthy enough to interrupt Israel right now (forward + phone ring), or should be skipped.
@@ -517,10 +531,12 @@ async function deliverMessageToGuest(params: {
 /**
  * Handles private non-owner messages sent to Zek's own account:
  * 1) First contact -> always sends Step 1 prompt ("write ONLY if very urgent, otherwise @israelashenafi"), 0 Gemini calls
- * 2) While waiting ("prompted" / "redirected") -> ignores bare greetings/acks; scans real messages with Gemini first:
- *    - If urgent/client -> forwards summary note to Israel, confirms to guest, rings/alerts Israel, marks "confirmed"
- *    - If NOT urgent -> skips forwarding to Israel (sends 1 polite redirect if first time, then silent skip)
- * 3) Any subsequent chatter after confirmed -> ignored cleanly (0 Gemini calls)
+ * 2) Subsequent messages ("prompted" / "redirected" / "confirmed"):
+ *    - Short closeout acks ("ok", "thanks") are ignored to avoid reply loops (0 Gemini calls)
+ *    - Bare greetings ("hey", "hello") stay silent before confirmation, and get a short status reminder after confirmation (0 Gemini calls)
+ *    - Substantive messages are scanned by Gemini for urgency first:
+ *      - Urgent/client -> forwarded to Israel, confirmed to guest, triggers ring alert (with cooldown)
+ *      - Non-urgent -> skipped from forwarding; replies once in "prompted" and politely in "confirmed"
  */
 export async function handleGuestMessage(params: {
   message: Api.Message;
@@ -557,9 +573,6 @@ export async function handleGuestMessage(params: {
 
   const stateKey = `${GUEST_STATE_KV_PREFIX}${senderId}`;
   const currentState = (await getKV(stateKey))?.trim();
-  if (currentState === "confirmed") {
-    return;
-  }
 
   const [hourlyCount, dailyCount] = await Promise.all([
     countGuestMessagesLastHour(senderId),
@@ -621,8 +634,23 @@ export async function handleGuestMessage(params: {
     return;
   }
 
-  // currentState === "prompted" or "redirected": ignore repeat greetings or short acks (0 Gemini calls)
-  if (greetingOnly || (!hasMedia && isNonUrgentAck(rawText))) {
+  // Avoid endless echo loops on pure closing acknowledgements ("ok", "thanks")
+  if (!hasMedia && isNonUrgentAck(rawText)) {
+    return;
+  }
+
+  if (greetingOnly) {
+    if (currentState === "confirmed") {
+      await recordGuestMessage(senderId);
+      await sendChunkedTelegramReply(
+        message,
+        chatId,
+        buildGuestConfirmedReplyMessage(config.SIGNATURE, false),
+        `mode=guest_confirmed_greeting user=${senderId}`,
+      );
+      await incrementCounterToday("guest");
+      await log("guest_confirmed_greeting", `user=${senderId} msg=${message.id}`);
+    }
     return;
   }
 
@@ -667,6 +695,14 @@ export async function handleGuestMessage(params: {
         );
         await incrementCounterToday("guest");
       }
+    } else if (currentState === "confirmed") {
+      await sendChunkedTelegramReply(
+        message,
+        chatId,
+        buildGuestConfirmedReplyMessage(config.SIGNATURE, true),
+        `mode=guest_confirmed_skip user=${senderId}`,
+      );
+      await incrementCounterToday("guest");
     }
     return;
   }
