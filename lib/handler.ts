@@ -783,6 +783,7 @@ async function runLlmAndReply(params: {
       enableEmailTools: mode === "owner" && !useSearch,
       enableDmTools: mode === "owner" && !useSearch,
       enableChannelTools: mode === "owner" && !useSearch && Boolean(allowChannelPublish),
+      enableSearchTool: mode === "owner" && !useSearch && config.ENABLE_SEARCH,
       gmailService: options?.gmailService,
       personalClient: options?.personalClient,
       postToChannel: options?.postToChannel,
