@@ -212,6 +212,73 @@ export const KILL_SWITCH_KV_KEY = "kill_switch";
 export const GUEST_OVERRIDE_KV_KEY = "guest_override";
 export const AWAY_OVERRIDE_KV_KEY = "away_override";
 export const LAST_OWNER_ACTIVITY_KV_KEY = "last_owner_activity";
+export const RUN_LOCK_KV_KEY = "run_lock";
+
+export type RunLockAcquireResult =
+  | { acquired: true }
+  | { acquired: false; activeRunId?: string; expiresAt?: number };
+
+/**
+ * Atomically acquires the global poll run_lock if absent or expired.
+ * Prevents multiple concurrent /api/poll invocations from connecting with the same Telegram session.
+ */
+export async function acquireRunLock(
+  runId: string,
+  ttlSeconds: number,
+): Promise<RunLockAcquireResult> {
+  const sql = getSql();
+  const clampedTtlMs = Math.max(30, Math.ceil(ttlSeconds)) * 1000;
+  const nowMs = Date.now();
+  const nextValue = JSON.stringify({
+    runId,
+    expiresAt: nowMs + clampedTtlMs,
+  });
+
+  const rows = await sql`
+    INSERT INTO kv (key, value, updated_at)
+    VALUES (${RUN_LOCK_KV_KEY}, ${nextValue}, NOW())
+    ON CONFLICT (key) DO UPDATE
+    SET value = EXCLUDED.value, updated_at = NOW()
+    WHERE CASE
+      WHEN kv.value ~ '^\\s*\\{.*"expiresAt"\\s*:\\s*\\d+'
+      THEN COALESCE((kv.value::jsonb->>'expiresAt')::bigint, 0) <= ${nowMs}
+      ELSE TRUE
+    END
+    RETURNING key
+  `;
+
+  if (rows.length > 0) {
+    return { acquired: true };
+  }
+
+  const current = await getKV(RUN_LOCK_KV_KEY);
+  try {
+    const parsed = current ? (JSON.parse(current) as Record<string, unknown>) : {};
+    return {
+      acquired: false,
+      activeRunId: typeof parsed.runId === "string" ? parsed.runId : undefined,
+      expiresAt: typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined,
+    };
+  } catch {
+    return { acquired: false };
+  }
+}
+
+/**
+ * Releases run_lock only when still owned by runId so stale handlers cannot clear newer locks.
+ */
+export async function releaseRunLock(runId: string): Promise<void> {
+  const sql = getSql();
+  await sql`
+    DELETE FROM kv
+    WHERE key = ${RUN_LOCK_KV_KEY}
+      AND CASE
+        WHEN kv.value ~ '^\\s*\\{'
+        THEN kv.value::jsonb->>'runId' = ${runId}
+        ELSE kv.value = ${runId}
+      END
+  `;
+}
 
 /**
  * Returns true when the persisted kill switch is enabled.
