@@ -45,8 +45,45 @@ import {
 
 export { escapeTagBoundary };
 
-export const INLINE_MEDIA_MAX_BYTES = 15 * 1024 * 1024;
+const INLINE_MEDIA_MAX_BYTES = 15 * 1024 * 1024;
 const MAX_TOOL_ITERATIONS = 5;
+const GEMINI_RETRY_DELAYS_MS = [1000, 2500] as const;
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+function isTransientGeminiError(err: unknown): boolean {
+  const status =
+    err && typeof err === "object" && "status" in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+  if (status === 429 || status === 503 || status === 502 || status === 504) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|temporarily/i.test(msg);
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  request: Parameters<GoogleGenAI["models"]["generateContent"]>[0],
+) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= GEMINI_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await ai.models.generateContent(request);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= GEMINI_RETRY_DELAYS_MS.length || !isTransientGeminiError(err)) {
+        throw err;
+      }
+      await sleep(GEMINI_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  throw lastError;
+}
+export { INLINE_MEDIA_MAX_BYTES };
+
 const DM_TOOL_NAMES = new Set(
   DM_FUNCTION_DECLARATIONS.map((decl) => decl.name ?? ""),
 );
@@ -428,7 +465,7 @@ export async function transcribeVoiceForCommand(
   const { part, uploadedFileName } = await buildMediaPart(ai, media);
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateContentWithRetry(ai, {
       model: config.GEMINI_MODEL,
       contents: [
         createPartFromText(
@@ -559,7 +596,7 @@ export async function generateReply(params: GenerateReplyParams): Promise<string
         return "Daily Gemini call cap reached.";
       }
 
-      const response = await ai.models.generateContent({
+      const response = await generateContentWithRetry(ai, {
         model: config.GEMINI_MODEL,
         contents: conversation,
         config: {

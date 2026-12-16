@@ -14,6 +14,7 @@ import {
   getKV,
   getLatestPendingAction,
   getPendingActionById,
+  hasLogSince,
   incrementCounterToday,
   isKillSwitchOn,
   listMemory,
@@ -567,6 +568,48 @@ async function handleEmailApprovalCommand(params: {
   await sendChunkedReply(message, chatId, answer, `email_edit=${draft.id}`);
 }
 
+function extractGroupWriteBlockCode(err: unknown): string | null {
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(
+    /\b(USER_BANNED_IN_CHANNEL|CHAT_WRITE_FORBIDDEN|CHAT_SEND_PLAIN_FORBIDDEN)\b/i,
+  );
+  return match ? match[1].toUpperCase() : null;
+}
+
+async function sendChunkedReplyWithGroupAlert(params: {
+  message: Api.Message;
+  chatId: string;
+  isGroupChat: boolean;
+  answer: string;
+  suffix: string;
+  options?: HandleMessageOptions;
+}): Promise<void> {
+  const { message, chatId, isGroupChat, answer, suffix, options } = params;
+  try {
+    await sendChunkedReply(message, chatId, answer, suffix);
+  } catch (err) {
+    const blockCode = isGroupChat ? extractGroupWriteBlockCode(err) : null;
+    if (blockCode) {
+      const recentlyNotified = await hasLogSince(
+        "group_write_blocked",
+        `chat=${chatId}`,
+        1800,
+      ).catch(() => false);
+      await log("group_write_blocked", `chat=${chatId} msg=${message.id} code=${blockCode}`).catch(
+        () => {},
+      );
+      if (!recentlyNotified && options?.notifyOwner) {
+        await options
+          .notifyOwner(
+            `I couldn't reply in your group chat (${chatId}) because Telegram returned ${blockCode}. Make Zek a minimal admin in the discussion group or check @SpamBot on Zek's account.`,
+          )
+          .catch(() => {});
+      }
+    }
+    throw err;
+  }
+}
+
 async function checkSearchAllowed(
   message: Api.Message,
   chatId: string,
@@ -921,12 +964,14 @@ async function runLlmAndReply(params: {
     throw err;
   }
 
-  await sendChunkedReply(
+  await sendChunkedReplyWithGroupAlert({
     message,
     chatId,
+    isGroupChat,
     answer,
-    `chars=${answer.length}${useSearch ? " search=true" : ""}${media ? ` media=${media.kind}` : ""}`,
-  );
+    suffix: `chars=${answer.length}${useSearch ? " search=true" : ""}${media ? ` media=${media.kind}` : ""}`,
+    options,
+  });
 }
 
 /**

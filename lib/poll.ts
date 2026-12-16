@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Api, TelegramClient } from "telegram";
 import type { EntityLike } from "telegram/define";
 import { NewMessage, type NewMessageEvent } from "telegram/events";
-import { log } from "./db";
+import { acquireRunLock, log, releaseRunLock } from "./db";
 import {
   ALWAYS_BLOCKED_CHAT_ID,
   getPollConfig,
@@ -56,15 +56,30 @@ function formatError(err: unknown): string {
 }
 
 /**
- * Runs one wake-up poll cycle: connects GramJS, catches up allowed chats,
- * listens live for RUN_SECONDS, and disconnects cleanly in try/finally.
+ * Runs one wake-up poll cycle: acquires run_lock so only one Telegram session runs at a time,
+ * connects GramJS, catches up allowed chats, listens live for RUN_SECONDS, and disconnects cleanly in try/finally.
  */
 export async function runPollCycle(
   config: PollConfig = getPollConfig(),
   onMessage?: PollMessageHandler,
-): Promise<{ runId: string; durationMs: number }> {
+): Promise<{ runId: string; durationMs: number; skipped?: boolean }> {
   const startedAt = Date.now();
   const runId = randomUUID().slice(0, 8);
+  const lockTtlSeconds = Math.max(config.RUN_SECONDS + 25, 60);
+
+  const lock = await acquireRunLock(runId, lockTtlSeconds);
+  if (!lock.acquired) {
+    await log(
+      "run_skipped",
+      `run=${runId} reason=locked activeRun=${lock.activeRunId ?? "unknown"}`,
+    ).catch(() => {});
+    return {
+      runId,
+      durationMs: Date.now() - startedAt,
+      skipped: true,
+    };
+  }
+
   await log("run_start", `run=${runId} runSeconds=${config.RUN_SECONDS}`);
 
   let client: TelegramClient | undefined;
@@ -305,6 +320,7 @@ export async function runPollCycle(
       client ? closeTelegramClient(client) : Promise.resolve(),
       personalClient ? personalClient.disconnect() : Promise.resolve(),
     ]);
+    await releaseRunLock(runId).catch(() => {});
     await log(
       "run_end",
       `run=${runId} durationMs=${Date.now() - startedAt} personal=${Boolean(personalClient)}`,
