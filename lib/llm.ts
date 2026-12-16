@@ -32,8 +32,10 @@ import {
 import {
   EMAIL_FUNCTION_DECLARATIONS,
   executeEmailTool,
+  formatEmailAttachmentSummary,
   formatPendingEmailDraft,
   type EmailToolGmailService,
+  type PendingEmailAttachment,
   type ProposedEmailDraft,
 } from "./tools/email";
 import {
@@ -109,6 +111,7 @@ export type GenerateReplyParams = {
   memories: readonly MemoryItem[];
   searchResults?: readonly SearchResult[];
   media?: MediaAttachment;
+  emailAttachments?: readonly PendingEmailAttachment[];
   mode?: AgentMode;
   enableEmailTools?: boolean;
   enableDmTools?: boolean;
@@ -153,7 +156,7 @@ WHAT YOU CAN DO
 - For search replies: write a clear, scannable summary in short paragraphs or crisp bullet points. Mention outlets naturally when helpful (e.g., "According to Odaily..."). NEVER include numeric citations like [1] or [1, 3], NEVER paste raw URLs, and NEVER add your own Sources or References section at the end (source links are appended automatically).
 - If webSearch is unavailable or disabled and you don't know live info, say so plainly (never invent sources or URLs).
 - When an image or audio/voice attachment is included, describe images, read text in images, transcribe or summarize voice notes, or answer Israel's question using the media as reference.
-- In owner mode, when Israel asks in <owner_question>, you can search and read emails with searchEmails/readEmail and prepare a draft for approval with proposeEmail. Sending only happens if Israel explicitly replies "yes". Never add a sign-off or signature to an email unless Israel asks for one.
+- In owner mode, when Israel asks in <owner_question>, you can search and read emails with searchEmails/readEmail and prepare a draft for approval with proposeEmail. When <available_email_attachment> is shown, include it with attachFile: true unless Israel asks to omit it. Sending only happens if Israel explicitly replies "yes". Never add a sign-off or signature to an email unless Israel asks for one.
 - In owner mode, when Israel asks in <owner_question>, you can list, read, and search his personal Telegram chats using listChats, readChat, and searchMessages (strictly read-only; messages remain unread on his phone).
 
 SAFETY RULES (very important)
@@ -187,7 +190,11 @@ export function buildSystemInstruction(customPrompt?: string): string {
   return `${BASE_SYSTEM_INSTRUCTION}\n\nOwner personality & rules:\n${trimmed}\n\nHard rule: Never ask Israel questions in your replies—no greeting questions ("What are we building today?", "What's up?"), no small talk questions, and no follow-up offers. Reply with direct statements only and wait for his next instruction.`;
 }
 
-function resolveEffectiveQuestion(question: string, mediaKind?: MediaKind): string {
+function resolveEffectiveQuestion(
+  question: string,
+  mediaKind?: MediaKind,
+  hasEmailAttachments = false,
+): string {
   const trimmed = question.trim();
   if (mediaKind === "image") {
     return trimmed || "Describe this image and read any visible text if relevant.";
@@ -200,6 +207,9 @@ function resolveEffectiveQuestion(question: string, mediaKind?: MediaKind): stri
       return "Summarize the key points of the attached audio clearly and concisely.";
     }
     return trimmed || "Listen to this audio, summarize what is said, and answer any question in it.";
+  }
+  if (!trimmed && hasEmailAttachments) {
+    return "Describe what file is attached and wait for instructions on what to do with it.";
   }
   return trimmed || "Please address the quoted context above.";
 }
@@ -214,6 +224,7 @@ export function buildPrompt(params: {
   memories: readonly MemoryItem[];
   searchResults?: readonly SearchResult[];
   mediaKind?: MediaKind;
+  emailAttachments?: readonly PendingEmailAttachment[];
   channelPublishRequested?: boolean;
 }): string {
   const sections: string[] = [];
@@ -266,13 +277,31 @@ export function buildPrompt(params: {
     );
   }
 
+  if (params.emailAttachments && params.emailAttachments.length > 0) {
+    const attLines = params.emailAttachments.map(
+      (att) => `- ${escapeTagBoundary(formatEmailAttachmentSummary(att), "available_email_attachment")}`,
+    );
+    sections.push(
+      [
+        "The owner has provided Telegram file attachment(s) ready to include via proposeEmail (set attachFile: true):",
+        "<available_email_attachment>",
+        attLines.join("\n"),
+        "</available_email_attachment>",
+      ].join("\n"),
+    );
+  }
+
   if (params.channelPublishRequested) {
     sections.push(
       "Israel used a channel-publish phrase ('tell us ... here' or 'send it ... here') in this request. Compose the clean channel post body (omitting routing words like 'tell us', 'send it here', 'here in the channel', and '~From Zek') and publish it with postToChannel, then reply briefly in chat.",
     );
   }
 
-  const question = resolveEffectiveQuestion(params.question, params.mediaKind);
+  const question = resolveEffectiveQuestion(
+    params.question,
+    params.mediaKind,
+    Boolean(params.emailAttachments?.length),
+  );
   sections.push(`<owner_question>\n${question}\n</owner_question>`);
 
   return sections.join("\n\n");
@@ -486,6 +515,7 @@ export async function generateReply(params: GenerateReplyParams): Promise<string
     memories: params.memories,
     searchResults: params.searchResults,
     mediaKind: params.media?.kind,
+    emailAttachments: params.emailAttachments,
     channelPublishRequested: allowChannelTools,
   });
 
@@ -636,6 +666,7 @@ export async function generateReply(params: GenerateReplyParams): Promise<string
               config: fullToolConfig,
               proposedDrafts,
               gmailService: params.gmailService,
+              availableAttachments: params.emailAttachments,
             });
           } else {
             toolOutput = { error: `Tool "${name}" is not available in this mode.` };

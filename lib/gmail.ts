@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { google, type gmail_v1 } from "googleapis";
 import { getEnv, type EnvConfig } from "./env";
 
@@ -36,6 +37,12 @@ export type EmailDetail = {
   subject: string;
   date: string;
   body: string;
+};
+
+export type EmailAttachment = {
+  filename: string;
+  mimeType: string;
+  contentBase64: string;
 };
 
 /**
@@ -274,6 +281,97 @@ function encodeRfc2047IfNeeded(value: string): string {
   return `=?UTF-8?B?${encoded}?=`;
 }
 
+function sanitizeAttachmentFilename(filename: string): string {
+  const leaf = filename.split(/[\\/]/).pop() ?? "";
+  const cleaned = leaf.replace(/[\x00-\x1f\x7f"\\]/g, "").trim();
+  return cleaned || "attachment";
+}
+
+function sanitizeAttachmentMimeType(mimeType: string): string {
+  const clean = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(clean)) {
+    return clean;
+  }
+  return "application/octet-stream";
+}
+
+function wrapBase64Lines(base64: string): string {
+  const compact = base64.replace(/\s+/g, "");
+  return compact.replace(/(.{76})/g, "$1\r\n").trimEnd();
+}
+
+/**
+ * Builds a raw RFC 2822 / MIME email string, using multipart/mixed when attachments are present.
+ */
+export function buildRawMimeEmail(params: {
+  from?: string;
+  to: string;
+  subject: string;
+  body: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments?: readonly EmailAttachment[];
+}): string {
+  const safeTo = sanitizeHeaderValue(params.to);
+  const safeSubject = sanitizeHeaderValue(params.subject) || "(no subject)";
+  const normalizedBody = params.body.replace(/\r?\n/g, "\r\n");
+
+  const commonHeaders = [
+    ...(params.from?.trim()
+      ? [`From: ${sanitizeHeaderValue(params.from)}`]
+      : []),
+    `To: ${safeTo}`,
+    `Subject: ${encodeRfc2047IfNeeded(safeSubject)}`,
+    ...(params.inReplyTo ? [`In-Reply-To: ${params.inReplyTo}`] : []),
+    ...(params.references ? [`References: ${params.references}`] : []),
+    "MIME-Version: 1.0",
+  ];
+
+  const validAttachments = (params.attachments ?? []).filter(
+    (att) => att && typeof att.contentBase64 === "string" && att.contentBase64.replace(/\s+/g, "").length > 0,
+  );
+
+  if (validAttachments.length === 0) {
+    return [
+      ...commonHeaders,
+      'Content-Type: text/plain; charset="UTF-8"',
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      normalizedBody,
+    ].join("\r\n");
+  }
+
+  const boundary = `----=_Zek_${randomBytes(12).toString("hex")}`;
+  const parts: string[] = [
+    `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${normalizedBody}`,
+  ];
+
+  for (const att of validAttachments) {
+    const safeName = encodeRfc2047IfNeeded(sanitizeAttachmentFilename(att.filename));
+    const safeMime = sanitizeAttachmentMimeType(att.mimeType);
+    const encodedData = wrapBase64Lines(att.contentBase64);
+    parts.push(
+      [
+        `--${boundary}`,
+        `Content-Type: ${safeMime}; name="${safeName}"`,
+        `Content-Disposition: attachment; filename="${safeName}"`,
+        "Content-Transfer-Encoding: base64",
+        "",
+        encodedData,
+      ].join("\r\n"),
+    );
+  }
+
+  return [
+    ...commonHeaders,
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    "",
+    ...parts,
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+}
+
 /**
  * Sends an email via Gmail API. Must ONLY be invoked by owner approval code ("zek yes"), never by Gemini.
  */
@@ -281,7 +379,7 @@ export async function sendEmail(
   to: string,
   subject: string,
   body: string,
-  options?: { replyToId?: string },
+  options?: { replyToId?: string; attachments?: readonly EmailAttachment[] },
   config: GmailConfig = getEnv(),
 ): Promise<{ id: string; threadId?: string }> {
   const safeTo = sanitizeHeaderValue(to);
@@ -290,7 +388,6 @@ export async function sendEmail(
   }
 
   const safeSubject = sanitizeHeaderValue(subject) || "(no subject)";
-  const normalizedBody = body.replace(/\r?\n/g, "\r\n");
 
   const gmail = getGmailClient(config);
 
@@ -321,20 +418,15 @@ export async function sendEmail(
     }
   }
 
-  const headerLines = [
-    ...(config.GMAIL_ADDRESS?.trim()
-      ? [`From: ${sanitizeHeaderValue(config.GMAIL_ADDRESS)}`]
-      : []),
-    `To: ${safeTo}`,
-    `Subject: ${encodeRfc2047IfNeeded(safeSubject)}`,
-    ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
-    ...(references ? [`References: ${references}`] : []),
-    "MIME-Version: 1.0",
-    'Content-Type: text/plain; charset="UTF-8"',
-    "Content-Transfer-Encoding: 8bit",
-  ];
-
-  const rawMessage = `${headerLines.join("\r\n")}\r\n\r\n${normalizedBody}`;
+  const rawMessage = buildRawMimeEmail({
+    from: config.GMAIL_ADDRESS,
+    to: safeTo,
+    subject: safeSubject,
+    body,
+    inReplyTo,
+    references,
+    attachments: options?.attachments,
+  });
   const raw = Buffer.from(rawMessage, "utf8").toString("base64url");
 
   const response = await gmail.users.messages.send({

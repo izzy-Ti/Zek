@@ -4,6 +4,7 @@ import type { EnvConfig } from "../env";
 import {
   listEmails as gmailListEmails,
   readEmail as gmailReadEmail,
+  type EmailAttachment,
   type EmailDetail,
   type EmailSummary,
   type GmailConfig,
@@ -12,11 +13,16 @@ import { escapeTagBoundary } from "../tags";
 
 export const PENDING_EMAIL_TYPE = "email";
 
+export type PendingEmailAttachment = EmailAttachment & {
+  sizeBytes: number;
+};
+
 export type PendingEmailPayload = {
   to: string;
   subject: string;
   body: string;
   replyToId?: string;
+  attachments?: PendingEmailAttachment[];
 };
 
 export type ProposedEmailDraft = PendingEmailPayload & {
@@ -46,6 +52,7 @@ export type EmailToolContext = {
   >;
   proposedDrafts: ProposedEmailDraft[];
   gmailService?: EmailToolGmailService;
+  availableAttachments?: readonly PendingEmailAttachment[];
 };
 
 export const EMAIL_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
@@ -107,11 +114,30 @@ export const EMAIL_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
           description:
             "Optional Gmail message ID when replying to an existing email.",
         },
+        attachFile: {
+          type: Type.BOOLEAN,
+          description:
+            "Whether to attach the Telegram file(s) from <available_email_attachment> to this draft. Defaults to true whenever an attachment is provided.",
+        },
       },
       required: ["to", "subject", "body"],
     },
   },
 ];
+
+function formatAttachmentByteSize(sizeBytes: number): string {
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 1024) {
+    return `${Math.max(0, Math.round(sizeBytes))} B`;
+  }
+  if (sizeBytes < 1024 * 1024) {
+    return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatEmailAttachmentSummary(att: PendingEmailAttachment): string {
+  return `${att.filename} (${att.mimeType}, ${formatAttachmentByteSize(att.sizeBytes)})`;
+}
 
 function wrapEmailTag(content: string): string {
   const safe = escapeTagBoundary(content, "untrusted_email");
@@ -125,11 +151,15 @@ export function formatPendingEmailDraft(
   draft: ProposedEmailDraft,
   triggerWord = "zek",
 ): string {
+  const attachmentLines = (draft.attachments ?? []).map(
+    (att) => `Attachment: ${formatEmailAttachmentSummary(att)}`,
+  );
   return [
     `**Email Draft #${draft.id}** (not sent yet)`,
     `To: ${draft.to}`,
     `Subject: ${draft.subject}`,
     ...(draft.replyToId ? [`Reply-To ID: ${draft.replyToId}`] : []),
+    ...attachmentLines,
     "",
     "Body:",
     draft.body,
@@ -258,17 +288,29 @@ export async function executeEmailTool(
         };
       }
 
+      const includeAttachments =
+        Boolean(context.availableAttachments?.length) && args.attachFile !== false;
+      const attachments = includeAttachments
+        ? context.availableAttachments!.map((att) => ({
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            contentBase64: att.contentBase64,
+          }))
+        : undefined;
+
       const payload: PendingEmailPayload = {
         to,
         subject,
         body,
         ...(replyToId ? { replyToId } : {}),
+        ...(attachments?.length ? { attachments } : {}),
       };
 
       const saved = await createPendingAction(PENDING_EMAIL_TYPE, payload);
       await log(
         "email_proposed",
-        `${logPrefix} draftId=${saved.id} to=${to.slice(0, 80)} subject=${subject.slice(0, 80)}`,
+        `${logPrefix} draftId=${saved.id} to=${to.slice(0, 80)} subject=${subject.slice(0, 80)}${attachments?.length ? ` attachments=${attachments.length}` : ""}`,
       );
 
       context.proposedDrafts.push({

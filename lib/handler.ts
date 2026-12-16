@@ -22,7 +22,11 @@ import {
   updatePendingActionStatus,
 } from "./db";
 import { ALWAYS_BLOCKED_CHAT_ID, getEnv, type EnvConfig } from "./env";
-import { sendEmail as gmailSendEmail, type GmailConfig } from "./gmail";
+import {
+  sendEmail as gmailSendEmail,
+  type EmailAttachment,
+  type GmailConfig,
+} from "./gmail";
 import { handleGuestMessage, tryHandleOwnerGuestRelay, type GuestHandlerOptions } from "./guest";
 import {
   generateReply,
@@ -31,7 +35,12 @@ import {
   type ChatHistoryTurn,
   type MediaAttachment,
 } from "./llm";
-import { detectMessageMedia, downloadMediaWithinLimit } from "./media";
+import {
+  detectMessageFile,
+  detectMessageMedia,
+  downloadMediaWithinLimit,
+  downloadMessageFileWithinLimit,
+} from "./media";
 import { webSearch, type SearchResult } from "./search";
 import type { ReadOnlyPersonalClient } from "./telegram";
 import {
@@ -46,8 +55,10 @@ import {
   type ChannelPostSender,
 } from "./tools/channel";
 import {
+  formatEmailAttachmentSummary,
   PENDING_EMAIL_TYPE,
   type EmailToolGmailService,
+  type PendingEmailAttachment,
   type PendingEmailPayload,
 } from "./tools/email";
 
@@ -57,7 +68,7 @@ export type EmailSender = (
   to: string,
   subject: string,
   body: string,
-  options?: { replyToId?: string },
+  options?: { replyToId?: string; attachments?: readonly EmailAttachment[] },
   config?: GmailConfig,
 ) => Promise<{ id: string; threadId?: string }>;
 
@@ -375,12 +386,16 @@ async function handleEmailApprovalCommand(params: {
     }
 
     const sender: EmailSender = options?.emailSender ?? gmailSendEmail;
+    const attachments = draft.payload.attachments;
     try {
       await sender(
         draft.payload.to,
         draft.payload.subject,
         draft.payload.body,
-        { replyToId: draft.payload.replyToId },
+        {
+          replyToId: draft.payload.replyToId,
+          ...(attachments?.length ? { attachments } : {}),
+        },
         config,
       );
     } catch (err) {
@@ -401,14 +416,20 @@ async function handleEmailApprovalCommand(params: {
 
     await updatePendingActionStatus(draft.id, "sent");
     await incrementCounterToday("email");
+    const attCount = attachments?.length ?? 0;
+    const attDetail = attCount > 0 ? ` attachments=${attCount}` : "";
+    const attSummary =
+      attCount > 0
+        ? ` with ${attCount} attachment${attCount === 1 ? "" : "s"} (${attachments!.map((a) => a.filename).join(", ")})`
+        : "";
     await log(
       "email_sent",
-      `chat=${chatId} msg=${message.id} draftId=${draft.id} to=${draft.payload.to.slice(0, 80)} subject=${draft.payload.subject.slice(0, 80)}`,
+      `chat=${chatId} msg=${message.id} draftId=${draft.id} to=${draft.payload.to.slice(0, 80)} subject=${draft.payload.subject.slice(0, 80)}${attDetail}`,
     );
     await sendChunkedReply(
       message,
       chatId,
-      `Email #${draft.id} sent to ${draft.payload.to} ("${draft.payload.subject}").`,
+      `Email #${draft.id} sent to ${draft.payload.to} ("${draft.payload.subject}")${attSummary}.`,
       `email_sent=${draft.id}`,
     );
     return;
@@ -509,19 +530,24 @@ async function handleEmailApprovalCommand(params: {
   );
 
   const memories = await listMemory();
+  const preservedAttachments = draft.payload.attachments;
   const existingDraftContext = [
     `Previous pending email draft #${draft.id}:`,
     `To: ${draft.payload.to}`,
     `Subject: ${draft.payload.subject}`,
     ...(draft.payload.replyToId ? [`Reply-To ID: ${draft.payload.replyToId}`] : []),
+    ...(preservedAttachments ?? []).map(
+      (att) => `Attachment: ${formatEmailAttachmentSummary(att)}`,
+    ),
     "Body:",
     draft.payload.body,
   ].join("\n");
 
   const answer = await generateReply({
-    question: `Revise the pending email draft according to this instruction: ${command.instruction}. Keep To, Subject, and Reply-To ID unchanged unless requested, and do NOT add a signature unless asked. Call proposeEmail with the revised email.`,
+    question: `Revise the pending email draft according to this instruction: ${command.instruction}. Keep To, Subject, Reply-To ID, and attachments unchanged unless requested, and do NOT add a signature unless asked. Call proposeEmail with the revised email.`,
     contextText: existingDraftContext,
     memories,
+    emailAttachments: preservedAttachments,
     mode: "owner",
     enableEmailTools: true,
     forceProposeEmail: true,
@@ -672,6 +698,92 @@ async function fetchRecentChatHistory(params: {
   return selectedNewestFirst.reverse();
 }
 
+const MAX_EMAIL_ATTACHMENT_MB = 12;
+
+function toPendingEmailAttachment(params: {
+  filename: string;
+  mimeType: string;
+  buffer: Buffer;
+}): PendingEmailAttachment {
+  return {
+    filename: params.filename,
+    mimeType: params.mimeType,
+    sizeBytes: params.buffer.length,
+    contentBase64: params.buffer.toString("base64"),
+  };
+}
+
+function looksLikeEmailAttachmentReference(text: string): boolean {
+  const hasEmailVerb = /\b(?:email|mail|gmail|send)\b/i.test(text);
+  const hasFileCue =
+    /\b(?:file|pdf|doc(?:ument)?|attachment|attach|resume|cv|sheet|spreadsheet|zip|image|photo|pic|screenshot|audio|voice|recording|report)\b/i.test(
+      text,
+    ) || /\b(?:the|this|that)\s+(?:one|above)\b/i.test(text);
+  return hasEmailVerb && hasFileCue;
+}
+
+async function resolveRecentOwnerEmailAttachment(params: {
+  message: Api.Message;
+  chatId: string;
+  config: EnvConfig;
+  options?: HandleMessageOptions;
+}): Promise<{ attachment?: PendingEmailAttachment; errorReply?: string }> {
+  const { message, chatId, config, options } = params;
+  if (!Number.isFinite(message.id) || message.id <= 1 || !config.ENABLE_MEDIA) {
+    return {};
+  }
+
+  let recentMessages: readonly Api.Message[] = [];
+  if (options?.recentMessages) {
+    recentMessages = options.recentMessages;
+  } else {
+    const client = (message as { client?: TelegramClient }).client;
+    if (!client || typeof client.getMessages !== "function") {
+      return {};
+    }
+    try {
+      const chatTarget =
+        typeof message.getInputChat === "function"
+          ? await message.getInputChat()
+          : (message.inputChat ?? message.chatId ?? chatId);
+      if (!chatTarget) {
+        return {};
+      }
+      recentMessages = await client.getMessages(chatTarget, {
+        limit: 8,
+        offsetId: message.id,
+      });
+    } catch {
+      return {};
+    }
+  }
+
+  const ordered = [...recentMessages]
+    .filter((item) => item && typeof item.id === "number" && item.id < message.id && !item.out)
+    .sort((a, b) => b.id - a.id);
+
+  for (const item of ordered) {
+    const itemSender = item.senderId?.toString() ?? "";
+    if (itemSender && itemSender !== config.OWNER_ID) {
+      continue;
+    }
+    const detected = detectMessageFile(item);
+    if (!detected) {
+      continue;
+    }
+    const maxAttachMb = Math.min(config.MAX_MEDIA_MB, MAX_EMAIL_ATTACHMENT_MB);
+    const downloaded = await downloadMessageFileWithinLimit(detected, maxAttachMb);
+    if (!downloaded.ok) {
+      return { errorReply: downloaded.replyMessage };
+    }
+    return {
+      attachment: toPendingEmailAttachment(downloaded),
+    };
+  }
+
+  return {};
+}
+
 async function runLlmAndReply(params: {
   message: Api.Message;
   chatId: string;
@@ -681,6 +793,7 @@ async function runLlmAndReply(params: {
   useSearch: boolean;
   allowChannelPublish?: boolean;
   media?: MediaAttachment;
+  emailAttachments?: readonly PendingEmailAttachment[];
   mode: AgentMode;
   config: EnvConfig;
   options?: HandleMessageOptions;
@@ -694,6 +807,7 @@ async function runLlmAndReply(params: {
     useSearch,
     allowChannelPublish,
     media,
+    emailAttachments,
     mode,
     config,
     options,
@@ -703,7 +817,7 @@ async function runLlmAndReply(params: {
     return;
   }
 
-  if (!question && !contextText && !media) {
+  if (!question && !contextText && !media && !emailAttachments?.length) {
     const promptMsg = useSearch
       ? `Usage: ${config.TRIGGER_WORD} search <query>`
       : `Send a question after "${config.TRIGGER_WORD}", or reply to a message with it.`;
@@ -779,6 +893,7 @@ async function runLlmAndReply(params: {
       memories,
       searchResults,
       media,
+      emailAttachments,
       mode,
       enableEmailTools: mode === "owner" && !useSearch,
       enableDmTools: mode === "owner" && !useSearch,
@@ -895,10 +1010,11 @@ export async function handleMessage(
   }
 
   const directMedia = detectMessageMedia(message);
+  const directFile = detectMessageFile(message);
   const isCaptionlessVoice = Boolean(directMedia?.isVoice && !rawText);
 
   let trigger: TriggerMatch | null = null;
-  if (directMedia) {
+  if (directMedia || directFile) {
     if (isCaptionlessVoice) {
       if (!config.VOICE_COMMANDS) {
         return;
@@ -906,7 +1022,7 @@ export async function handleMessage(
       trigger = { promptText: "", commandText: "" };
     } else {
       trigger = matchTrigger(rawText, config.TRIGGER_WORD);
-      if (!trigger || trigger.commandText === null) {
+      if (!trigger) {
         return;
       }
     }
@@ -917,11 +1033,11 @@ export async function handleMessage(
     }
   }
 
-  const searchQuery = !directMedia ? extractSearchQuery(trigger.commandText) : null;
+  const searchQuery = !directMedia && !directFile ? extractSearchQuery(trigger.commandText) : null;
   const useSearch = searchQuery !== null;
   const question = useSearch ? searchQuery : trigger.promptText;
   const command =
-    !directMedia && !useSearch && trigger.commandText
+    !directMedia && !directFile && !useSearch && trigger.commandText
       ? parseCommand(trigger.commandText)
       : null;
 
@@ -964,7 +1080,7 @@ export async function handleMessage(
   }
 
   // 9. Extract reply/thread context and handle owner->guest forwarding relays in private chat only (0 Gemini calls)
-  const replyMsg = !directMedia ? await getReplyMessageSafe(message) : undefined;
+  const replyMsg = !directMedia && !directFile ? await getReplyMessageSafe(message) : undefined;
   if (
     !isGroupChat &&
     !hasChannelPublishPhrase(rawText) &&
@@ -980,19 +1096,21 @@ export async function handleMessage(
     return;
   }
 
-  const threadRootMsg = !directMedia
+  const threadRootMsg = !directMedia && !directFile
     ? await getThreadRootMessageSafe(message, replyMsg)
     : undefined;
   const replyMedia =
-    trigger.commandText !== null
-      ? (replyMsg ? detectMessageMedia(replyMsg) : null) ??
-        (threadRootMsg ? detectMessageMedia(threadRootMsg) : null)
-      : null;
+    (replyMsg ? detectMessageMedia(replyMsg) : null) ??
+    (threadRootMsg ? detectMessageMedia(threadRootMsg) : null);
+  const replyFile =
+    (replyMsg ? detectMessageFile(replyMsg) : null) ??
+    (threadRootMsg ? detectMessageFile(threadRootMsg) : null);
   const contextText =
     replyMsg || threadRootMsg
       ? extractTextFromReply(message, replyMsg, threadRootMsg)
       : undefined;
   const activeMedia = directMedia ?? replyMedia;
+  const activeFile = directFile ?? replyFile;
 
   const historyExcludeIds = new Set<number>();
   if (typeof replyMsg?.id === "number") {
@@ -1090,6 +1208,20 @@ export async function handleMessage(
       return;
     }
 
+    const mediaEmailAttachments =
+      !isCaptionlessVoice &&
+      downloaded.buffer.length <= MAX_EMAIL_ATTACHMENT_MB * 1024 * 1024
+        ? [
+            toPendingEmailAttachment({
+              filename:
+                activeFile?.filename ??
+                (downloaded.kind === "image" ? "photo.jpg" : "audio.ogg"),
+              mimeType: downloaded.mimeType,
+              buffer: downloaded.buffer,
+            }),
+          ]
+        : undefined;
+
     await runLlmAndReply({
       message,
       chatId,
@@ -1099,11 +1231,62 @@ export async function handleMessage(
       useSearch: false,
       allowChannelPublish: hasChannelPublishPhrase(rawText),
       media: mediaAttachment,
+      emailAttachments: mediaEmailAttachments,
       mode,
       config,
       options,
     });
     return;
+  }
+
+  let emailAttachments: PendingEmailAttachment[] | undefined;
+  if (activeFile) {
+    if (!config.ENABLE_MEDIA) {
+      await log("media_disabled", `chat=${chatId} msg=${message.id}`);
+      await sendChunkedReply(
+        message,
+        chatId,
+        "Media processing is currently disabled.",
+        "media_disabled",
+      );
+      return;
+    }
+
+    const maxAttachMb = Math.min(config.MAX_MEDIA_MB, MAX_EMAIL_ATTACHMENT_MB);
+    const downloadedFile = await downloadMessageFileWithinLimit(activeFile, maxAttachMb);
+    if (!downloadedFile.ok) {
+      await log(
+        "media_rejected",
+        `chat=${chatId} msg=${message.id} reason=${downloadedFile.reason}`,
+      );
+      await sendChunkedReply(
+        message,
+        chatId,
+        downloadedFile.replyMessage,
+        `file_rejected=${downloadedFile.reason}`,
+      );
+      return;
+    }
+    emailAttachments = [toPendingEmailAttachment(downloadedFile)];
+  } else if (!useSearch && !isGroupChat && looksLikeEmailAttachmentReference(question)) {
+    const recentFile = await resolveRecentOwnerEmailAttachment({
+      message,
+      chatId,
+      config,
+      options,
+    });
+    if (recentFile.errorReply) {
+      await sendChunkedReply(
+        message,
+        chatId,
+        recentFile.errorReply,
+        "recent_file_rejected",
+      );
+      return;
+    }
+    if (recentFile.attachment) {
+      emailAttachments = [recentFile.attachment];
+    }
   }
 
   await runLlmAndReply({
@@ -1114,6 +1297,7 @@ export async function handleMessage(
     historyExcludeIds,
     useSearch,
     allowChannelPublish: hasChannelPublishPhrase(rawText),
+    emailAttachments,
     mode,
     config,
     options,
