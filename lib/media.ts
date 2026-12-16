@@ -23,6 +23,27 @@ export type DownloadedMediaResult =
       replyMessage: string;
     };
 
+export type DetectedTelegramFile = {
+  filename: string;
+  mimeType: string;
+  sizeBytes?: number;
+  message: Api.Message;
+};
+
+export type DownloadedTelegramFileResult =
+  | {
+      ok: true;
+      filename: string;
+      mimeType: string;
+      sizeBytes: number;
+      buffer: Buffer;
+    }
+  | {
+      ok: false;
+      reason: "too_large" | "empty";
+      replyMessage: string;
+    };
+
 const SUPPORTED_IMAGE_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
@@ -78,6 +99,185 @@ function parseNumericSize(rawSize: unknown): number | undefined {
 
 export function formatMegabytes(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+const MIME_EXTENSION_MAP: Record<string, string> = {
+  "application/pdf": "pdf",
+  "application/zip": "zip",
+  "application/json": "json",
+  "text/plain": "txt",
+  "text/csv": "csv",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "audio/ogg": "ogg",
+  "audio/opus": "opus",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/wav": "wav",
+  "audio/aac": "aac",
+  "audio/flac": "flac",
+  "audio/webm": "webm",
+  "video/mp4": "mp4",
+};
+
+function sanitizeFilename(raw: string): string {
+  const leaf = raw.split(/[\\/]/).pop() ?? "";
+  return leaf.replace(/[\x00-\x1f\x7f"<>|:*?]/g, "").trim();
+}
+
+function extractDocumentAttributeFilename(message: Api.Message): string {
+  const doc = message.document as
+    | { attributes?: Array<{ fileName?: unknown }> }
+    | undefined;
+  for (const attr of doc?.attributes ?? []) {
+    if (typeof attr?.fileName === "string" && attr.fileName.trim()) {
+      const cleaned = sanitizeFilename(attr.fileName);
+      if (cleaned) {
+        return cleaned;
+      }
+    }
+  }
+  return "";
+}
+
+function resolveTelegramFilename(
+  message: Api.Message,
+  fallbackBase: string,
+  mimeType: string,
+): string {
+  const fromFile =
+    typeof message.file?.name === "string"
+      ? sanitizeFilename(message.file.name)
+      : "";
+  if (fromFile) {
+    return fromFile;
+  }
+
+  const fromAttr = extractDocumentAttributeFilename(message);
+  if (fromAttr) {
+    return fromAttr;
+  }
+
+  const ext = MIME_EXTENSION_MAP[mimeType] ?? "";
+  return ext ? `${fallbackBase}.${ext}` : fallbackBase;
+}
+
+/**
+ * Detects any downloadable file attachment on a Telegram message (documents, PDFs, photos, audio, voice, video).
+ */
+export function detectMessageFile(message: Api.Message): DetectedTelegramFile | null {
+  if (!message) {
+    return null;
+  }
+
+  const sizeBytes = parseNumericSize(message.file?.size ?? message.document?.size);
+
+  if (message.photo) {
+    const mimeType = "image/jpeg";
+    return {
+      filename: resolveTelegramFilename(message, "photo", mimeType),
+      mimeType,
+      sizeBytes,
+      message,
+    };
+  }
+
+  if (message.voice) {
+    const mimeType = normalizeMediaMimeType(message.file?.mimeType || "audio/ogg") || "audio/ogg";
+    return {
+      filename: resolveTelegramFilename(message, "voice", mimeType),
+      mimeType,
+      sizeBytes,
+      message,
+    };
+  }
+
+  if (message.audio) {
+    const mimeType = normalizeMediaMimeType(message.file?.mimeType || "audio/mpeg") || "audio/mpeg";
+    return {
+      filename: resolveTelegramFilename(message, "audio", mimeType),
+      mimeType,
+      sizeBytes,
+      message,
+    };
+  }
+
+  if (message.video) {
+    const mimeType = normalizeMediaMimeType(message.file?.mimeType || "video/mp4") || "video/mp4";
+    return {
+      filename: resolveTelegramFilename(message, "video", mimeType),
+      mimeType,
+      sizeBytes,
+      message,
+    };
+  }
+
+  if (message.document || message.file) {
+    const mimeType =
+      normalizeMediaMimeType(message.file?.mimeType || message.document?.mimeType || "") ||
+      "application/octet-stream";
+    return {
+      filename: resolveTelegramFilename(message, "attachment", mimeType),
+      mimeType,
+      sizeBytes,
+      message,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Validates size against maxMb and downloads any Telegram file attachment into memory.
+ */
+export async function downloadMessageFileWithinLimit(
+  file: DetectedTelegramFile,
+  maxMb: number,
+): Promise<DownloadedTelegramFileResult> {
+  const maxBytes = maxMb * 1024 * 1024;
+  if (file.sizeBytes !== undefined && file.sizeBytes > maxBytes) {
+    return {
+      ok: false,
+      reason: "too_large",
+      replyMessage: `That file (${file.filename}) is too large (${formatMegabytes(file.sizeBytes)} MB). Max allowed size is ${maxMb} MB.`,
+    };
+  }
+
+  const downloaded = await file.message.downloadMedia({});
+  if (!Buffer.isBuffer(downloaded) || downloaded.length === 0) {
+    return {
+      ok: false,
+      reason: "empty",
+      replyMessage: `I couldn't download that file (${file.filename}).`,
+    };
+  }
+
+  if (downloaded.length > maxBytes) {
+    return {
+      ok: false,
+      reason: "too_large",
+      replyMessage: `That file (${file.filename}) is too large (${formatMegabytes(downloaded.length)} MB). Max allowed size is ${maxMb} MB.`,
+    };
+  }
+
+  return {
+    ok: true,
+    filename: file.filename,
+    mimeType: file.mimeType,
+    sizeBytes: downloaded.length,
+    buffer: downloaded,
+  };
 }
 
 /**
