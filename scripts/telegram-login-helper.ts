@@ -3,30 +3,47 @@ import * as readline from "node:readline/promises";
 import { loadEnvConfig } from "@next/env";
 import { StringSession } from "telegram/sessions";
 import { setKV } from "../lib/db";
-import { getDatabaseUrl, getTelegramCredentials } from "../lib/env";
-import { closeTelegramClient, createTelegramClient } from "../lib/telegram";
+import {
+  getDatabaseUrl,
+  getPersonalTelegramCredentials,
+  getTelegramClientOptions,
+  getTelegramCredentials,
+} from "../lib/env";
+import {
+  clearAuthPaused,
+  closeTelegramClient,
+  createTelegramClient,
+} from "../lib/telegram";
 
 loadEnvConfig(process.cwd());
 
 /**
  * Runs interactive terminal login for a Telegram account (phone, code, optional 2FA),
- * persists the resulting StringSession in kv, and prints the env assignment cleanly.
+ * persists the resulting StringSession in kv, clears any auth pause flag, and prints the env assignment cleanly.
  */
 export async function runInteractiveTelegramLogin(options: {
   kvKey: string;
+  pauseKvKey?: string;
   envVarName: string;
   accountLabel: string;
+  usePersonalCredentials?: boolean;
   warningNote?: string;
 }): Promise<void> {
-  getTelegramCredentials();
+  const credentials = options.usePersonalCredentials
+    ? getPersonalTelegramCredentials()
+    : getTelegramCredentials();
+  const metadata = getTelegramClientOptions();
   getDatabaseUrl();
 
   const rl = readline.createInterface({ input, output });
   const stringSession = new StringSession("");
-  const client = createTelegramClient(stringSession);
+  const client = createTelegramClient(stringSession, undefined, { credentials });
 
   try {
-    console.log(`\n=== Telegram Login: ${options.accountLabel} ===\n`);
+    console.log(`\n=== Telegram Login: ${options.accountLabel} ===`);
+    console.log(
+      `Device fingerprint: ${metadata.deviceModel} | ${metadata.systemVersion} | v${metadata.appVersion}\n`,
+    );
 
     await client.start({
       phoneNumber: async () =>
@@ -54,6 +71,9 @@ export async function runInteractiveTelegramLogin(options: {
     }
 
     await setKV(options.kvKey, sessionString);
+    if (options.pauseKvKey) {
+      await clearAuthPaused(options.pauseKvKey);
+    }
 
     const me = await client.getMe();
     const displayName =
@@ -62,8 +82,14 @@ export async function runInteractiveTelegramLogin(options: {
 
     console.log(`\nLogged in as ${displayName}${username} [ID: ${me.id.toString()}]`);
     console.log(`Saved session string to Neon database (kv key: "${options.kvKey}").`);
-    console.log(`\nAdd this to .env and Vercel:\n`);
+    if (options.pauseKvKey) {
+      console.log(`Cleared auth pause flag (kv key: "${options.pauseKvKey}").`);
+    }
+    console.log(`\nAdd this to .env and your host:\n`);
     console.log(`${options.envVarName}=${sessionString}\n`);
+    console.log(
+      "Stability tip: run `npm run worker` on a single persistent IP and keep TG_DEVICE_MODEL / TG_SYSTEM_VERSION / TG_APP_VERSION unchanged everywhere.\n",
+    );
     if (options.warningNote) {
       console.log(`Security reminder: ${options.warningNote}\n`);
     }

@@ -94,6 +94,22 @@ const telegramCredentialsSchema = z.object({
   TG_API_HASH: tgApiHashSchema,
 });
 
+export const DEFAULT_TG_DEVICE_MODEL = "Zek Desktop";
+export const DEFAULT_TG_SYSTEM_VERSION = "Linux 6.1";
+export const DEFAULT_TG_APP_VERSION = "1.0.0";
+export const DEFAULT_TG_LANG_CODE = "en";
+export const DEFAULT_TG_SYSTEM_LANG_CODE = "en-US";
+export const DEFAULT_TG_FLOOD_SLEEP_THRESHOLD = 60;
+
+export type TelegramClientMetadataOptions = Readonly<{
+  deviceModel: string;
+  systemVersion: string;
+  appVersion: string;
+  langCode: string;
+  systemLangCode: string;
+  floodSleepThreshold: number;
+}>;
+
 /**
  * Validates and returns TG_API_ID and TG_API_HASH for Telegram CLI/runtime helpers.
  */
@@ -111,6 +127,62 @@ export function getTelegramCredentials(
     throw new Error(`Invalid Telegram credentials: ${details}`);
   }
   return result.data;
+}
+
+/**
+ * Returns optional separate API credentials for the personal account when both
+ * TG_PERSONAL_API_ID and TG_PERSONAL_API_HASH are set; otherwise falls back to TG_API_ID/TG_API_HASH.
+ */
+export function getPersonalTelegramCredentials(
+  rawEnv: Record<string, string | undefined> = process.env,
+): { TG_API_ID: number; TG_API_HASH: string } {
+  const hasPersonalId = rawEnv.TG_PERSONAL_API_ID?.trim();
+  const hasPersonalHash = rawEnv.TG_PERSONAL_API_HASH?.trim();
+
+  if (!hasPersonalId && !hasPersonalHash) {
+    return getTelegramCredentials(rawEnv);
+  }
+  if (!hasPersonalId || !hasPersonalHash) {
+    throw new Error(
+      "Invalid personal Telegram credentials: set both TG_PERSONAL_API_ID and TG_PERSONAL_API_HASH, or leave both empty.",
+    );
+  }
+  return getTelegramCredentials({
+    TG_API_ID: hasPersonalId,
+    TG_API_HASH: hasPersonalHash,
+  });
+}
+
+/**
+ * Returns stable, OS-independent GramJS InitConnection metadata so login and runtime
+ * always present the exact same device fingerprint to Telegram.
+ */
+export function getTelegramClientOptions(
+  rawEnv: Record<string, string | undefined> = process.env,
+): TelegramClientMetadataOptions {
+  const floodThresholdRaw = emptyToUndefined(rawEnv.TG_FLOOD_SLEEP_THRESHOLD);
+  const floodParsed = z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(300)
+    .default(DEFAULT_TG_FLOOD_SLEEP_THRESHOLD)
+    .safeParse(floodThresholdRaw);
+
+  if (!floodParsed.success) {
+    throw new Error(
+      "Invalid TG_FLOOD_SLEEP_THRESHOLD: expected an integer between 0 and 300",
+    );
+  }
+
+  return Object.freeze({
+    deviceModel: rawEnv.TG_DEVICE_MODEL?.trim() || DEFAULT_TG_DEVICE_MODEL,
+    systemVersion: rawEnv.TG_SYSTEM_VERSION?.trim() || DEFAULT_TG_SYSTEM_VERSION,
+    appVersion: rawEnv.TG_APP_VERSION?.trim() || DEFAULT_TG_APP_VERSION,
+    langCode: rawEnv.TG_LANG_CODE?.trim() || DEFAULT_TG_LANG_CODE,
+    systemLangCode: rawEnv.TG_SYSTEM_LANG_CODE?.trim() || DEFAULT_TG_SYSTEM_LANG_CODE,
+    floodSleepThreshold: floodParsed.data,
+  });
 }
 
 const tgSessionSchema = z.preprocess(emptyToUndefined, z.string().trim().default(""));
@@ -185,10 +257,29 @@ export function getGoogleOAuthCredentials(
   return result.data;
 }
 
+const optionalTgApiIdSchema = z.preprocess(
+  emptyToUndefined,
+  z.coerce
+    .number({ error: "TG_PERSONAL_API_ID must be a positive integer" })
+    .int("TG_PERSONAL_API_ID must be an integer")
+    .positive("TG_PERSONAL_API_ID must be a positive integer")
+    .optional(),
+);
+
 const pollEnvSchema = z.object({
   TG_API_ID: tgApiIdSchema,
   TG_API_HASH: tgApiHashSchema,
   TG_SESSION: tgSessionSchema,
+  TG_PERSONAL_API_ID: optionalTgApiIdSchema,
+  TG_PERSONAL_API_HASH: optionalString(),
+  TG_DEVICE_MODEL: optionalString(),
+  TG_SYSTEM_VERSION: optionalString(),
+  TG_APP_VERSION: optionalString(),
+  TG_LANG_CODE: optionalString(),
+  TG_SYSTEM_LANG_CODE: optionalString(),
+  TG_FLOOD_SLEEP_THRESHOLD: intWithDefault(DEFAULT_TG_FLOOD_SLEEP_THRESHOLD, 0, 300),
+  ENABLE_POLLING: booleanWithDefault(true),
+  WORKER_CATCHUP_INTERVAL_SECONDS: intWithDefault(600, 0, 86400),
   ENABLE_PERSONAL: booleanWithDefault(true),
   TG_PERSONAL_SESSION: tgSessionSchema,
   ALLOWED_CHAT_IDS: optionalAllowedChatIdsSchema,
@@ -196,6 +287,10 @@ const pollEnvSchema = z.object({
   DATABASE_URL: databaseUrlSchema,
   CRON_SECRET: cronSecretSchema,
   RUN_SECONDS: runSecondsSchema,
+  URGENT_WEBHOOK_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().url("URGENT_WEBHOOK_URL must be a valid URL").optional(),
+  ),
 });
 
 export type PollConfig = Readonly<
@@ -229,6 +324,16 @@ export const envSchema = z.object({
   TG_API_ID: tgApiIdSchema,
   TG_API_HASH: tgApiHashSchema,
   TG_SESSION: tgSessionSchema,
+  TG_PERSONAL_API_ID: optionalTgApiIdSchema,
+  TG_PERSONAL_API_HASH: optionalString(),
+  TG_DEVICE_MODEL: optionalString(),
+  TG_SYSTEM_VERSION: optionalString(),
+  TG_APP_VERSION: optionalString(),
+  TG_LANG_CODE: optionalString(),
+  TG_SYSTEM_LANG_CODE: optionalString(),
+  TG_FLOOD_SLEEP_THRESHOLD: intWithDefault(DEFAULT_TG_FLOOD_SLEEP_THRESHOLD, 0, 300),
+  ENABLE_POLLING: booleanWithDefault(true),
+  WORKER_CATCHUP_INTERVAL_SECONDS: intWithDefault(600, 0, 86400),
   OWNER_ID: z.preprocess(
     emptyToUndefined,
     z
