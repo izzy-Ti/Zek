@@ -28,10 +28,6 @@ async function main() {
 
   try {
     await client.connect();
-    if (!(await client.checkAuthorization())) {
-      throw new Error("Telegram session is not authorized. Run npm run tg:login again.");
-    }
-
     const me = await client.getMe();
     const myName = [me.firstName, me.lastName].filter(Boolean).join(" ") || "(no name)";
     const myHandle = me.username ? ` (@${me.username})` : "";

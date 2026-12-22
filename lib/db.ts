@@ -265,6 +265,35 @@ export async function acquireRunLock(
 }
 
 /**
+ * Renews run_lock TTL only while still owned by runId.
+ * Returns true if renewed, false if ownership was lost or the lock expired/changed.
+ */
+export async function renewRunLock(
+  runId: string,
+  ttlSeconds: number,
+): Promise<boolean> {
+  const sql = getSql();
+  const clampedTtlMs = Math.max(30, Math.ceil(ttlSeconds)) * 1000;
+  const nextValue = JSON.stringify({
+    runId,
+    expiresAt: Date.now() + clampedTtlMs,
+  });
+
+  const rows = await sql`
+    UPDATE kv
+    SET value = ${nextValue}, updated_at = NOW()
+    WHERE key = ${RUN_LOCK_KV_KEY}
+      AND CASE
+        WHEN kv.value ~ '^\\s*\\{'
+        THEN kv.value::jsonb->>'runId' = ${runId}
+        ELSE FALSE
+      END
+    RETURNING key
+  `;
+  return rows.length > 0;
+}
+
+/**
  * Releases run_lock only when still owned by runId so stale handlers cannot clear newer locks.
  */
 export async function releaseRunLock(runId: string): Promise<void> {

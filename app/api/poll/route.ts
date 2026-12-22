@@ -27,6 +27,13 @@ export async function GET(request: NextRequest) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  if (!config.ENABLE_POLLING) {
+    return new Response("polling disabled (worker mode)", {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+
   after(async () => {
     try {
       await runPollCycle(config, (message, context) =>

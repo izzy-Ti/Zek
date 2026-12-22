@@ -16,4 +16,4 @@ Personal Telegram AI agent built with Next.js, Gemini, GramJS, and Neon Postgres
 1. Install dependencies and configure `.env` from `.env.example`.
 2. Initialize database tables: `npm run db:init`
 3. Log Telegram sessions in: `npm run tg:login` (and optionally `npm run tg:personal`)
-4. Run `npm run dev` locally or deploy to Vercel with cron polling `/api/poll?key=<CRON_SECRET>`.
+4. Run `npm run worker` on a single persistent host (recommended, avoids daily `SESSION_REVOKED` from serverless IP rotation) or use `Dockerfile`; for Vercel serverless dev/fallback, poll `/api/poll?key=<CRON_SECRET>` and set `ENABLE_POLLING=false` when the worker is active.
